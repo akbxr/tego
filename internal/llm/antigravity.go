@@ -425,7 +425,27 @@ var agWireProfiles = map[string]struct {
 var (
 	agLevelFlashRe = regexp.MustCompile(`^gemini-(\d+)\.(\d+)-flash$`)
 	agGeminiVerRe  = regexp.MustCompile(`^gemini-(\d+)`)
+	agNamedRe      = regexp.MustCompile(`^gemini-(\d+)-[a-z]+$`) // gemini-4-neon
 )
+
+// Gemini 4 models served with an -xhigh variant besides -low, -medium and
+// -high (fetchAvailableModels, November 2026).
+var agXHighModels = map[string]bool{"gemini-4-neon": true, "gemini-4-hydrogen": true}
+
+// Output caps of the Gemini 4 models whose catalog entry says more than
+// the 64k default.
+var agNamedMaxOut = map[string]int{"gemini-4-neon": 262144, "gemini-4-hydrogen": 262144, "gemini-4-carbon": 262144}
+
+// namedLevelModel reports the Gemini 4+ models named by a word
+// (gemini-4-neon), which Antigravity serves as one model id per effort:
+// gemini-4-neon-low … -xhigh.
+func namedLevelModel(id string) bool {
+	if !agNamedRe.MatchString(id) {
+		return false
+	}
+	major, _ := strconv.Atoi(agGeminiVerRe.FindStringSubmatch(id)[1])
+	return major >= 4
+}
 
 func budgetThinking(budget int, include bool) *agThinkingConfig {
 	return &agThinkingConfig{IncludeThoughts: include, ThinkingBudget: &budget}
@@ -445,9 +465,13 @@ func thinkingOn(level string) bool {
 func resolveAntigravityModel(model, thinking string, maxTokens int) agTarget {
 	id := strings.ToLower(strings.TrimSpace(model))
 	// Antigravity offers low, medium and high for every model (Claude
-	// included): xhigh and max run as high.
+	// included), and xhigh for a few Gemini 4 ones: higher levels run as
+	// the highest.
 	if ThinkingRank(thinking) > ThinkingRank(ThinkingHigh) {
 		thinking = ThinkingHigh
+		if agXHighModels[id] {
+			thinking = ThinkingXHigh
+		}
 	}
 	on := thinkingOn(thinking)
 	t := agTarget{wire: model, reasoning: true, images: true}
@@ -475,6 +499,16 @@ func resolveAntigravityModel(model, thinking string, maxTokens int) agTarget {
 		} else {
 			t.thinking = levelThinking(strings.ToUpper(eff))
 		}
+	case namedLevelModel(id):
+		// gemini-4-neon and the like: each effort is its own model id, which
+		// sets the thinking level. A thinkingLevel sent along overrides it:
+		// HIGH on -xhigh thought a third less. Thinking off runs the lowest.
+		eff := thinking
+		if !on && eff != ThinkingXHigh {
+			eff = ThinkingLow
+		}
+		t.wire = id + "-" + eff
+		t.thinking = &agThinkingConfig{IncludeThoughts: true}
 	case id == "gemini-3.5-flash" || id == "gemini-3-flash":
 		switch thinking {
 		case ThinkingMedium:
@@ -540,6 +574,9 @@ func resolveAntigravityModel(model, thinking string, maxTokens int) agTarget {
 	if prof, ok := agWireProfiles[wire]; ok {
 		t.modelEnum = prof.enum
 		t.maxOutput = prof.maxOut
+	}
+	if n, ok := agNamedMaxOut[id]; ok {
+		t.maxOutput = n
 	}
 	limit := t.maxOutput
 	if maxTokens > 0 {
@@ -1136,11 +1173,11 @@ var agListAliases = map[string]string{
 // Raw ids hidden from the Antigravity catalog.
 var agListSkip = map[string]bool{"chat_20706": true, "chat_23310": true, "gemini-2.5-pro": true}
 
-var agEffortSuffixRe = regexp.MustCompile(`^(.+)-(low|medium|high|tiered)$`)
+var agEffortSuffixRe = regexp.MustCompile(`^(.+)-(low|medium|high|xhigh|tiered)$`)
 
 // ListModels queries v1internal:fetchAvailableModels, dropping internal,
-// tab-completion and image-generation models and folding the per-effort
-// variants into one id each.
+// tab-completion, image-generation and disabled models and folding the
+// per-effort variants into one id each.
 func (p *antigravityProvider) ListModels(ctx context.Context) ([]string, error) {
 	token, err := p.oauth.Token(ctx)
 	if err != nil {
@@ -1188,13 +1225,14 @@ func (pl *agModelsPayload) ids() []string {
 	seen := map[string]bool{}
 	var out []string
 	for id, m := range pl.Models {
-		if m.IsInternal || agListSkip[id] || skip[id] || strings.HasPrefix(id, "tab_") || strings.HasPrefix(id, "chat_") {
+		// gemini-4-neon-disabled: a model this account doesn't get.
+		if m.IsInternal || agListSkip[id] || skip[id] || strings.HasPrefix(id, "tab_") || strings.HasPrefix(id, "chat_") || strings.HasSuffix(id, "-disabled") {
 			continue
 		}
 		public := id
 		if a, ok := agListAliases[id]; ok {
 			public = a
-		} else if s := agEffortSuffixRe.FindStringSubmatch(id); s != nil && flashLevelModel(s[1]) {
+		} else if s := agEffortSuffixRe.FindStringSubmatch(id); s != nil && (flashLevelModel(s[1]) || namedLevelModel(s[1])) {
 			public = s[1]
 		}
 		if !seen[public] {

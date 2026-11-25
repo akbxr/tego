@@ -380,6 +380,9 @@ func TestUpperEffortLevels(t *testing.T) {
 	if got := EffectiveThinking(&antigravityProvider{}, "claude-opus-5-5", ThinkingMax); got != ThinkingHigh {
 		t.Errorf("EffectiveThinking antigravity: %q", got)
 	}
+	if got := EffectiveThinking(&antigravityProvider{}, "gemini-4-neon", ThinkingMax); got != ThinkingXHigh {
+		t.Errorf("EffectiveThinking antigravity gemini-4-neon: %q", got)
+	}
 	if got := EffectiveThinking(&anthropicProvider{}, "claude-opus-4-6", ThinkingXHigh); got != ThinkingHigh {
 		t.Errorf("EffectiveThinking opus 4.6: %q", got)
 	}

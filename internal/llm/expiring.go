@@ -85,7 +85,7 @@ func (p *Pool) expiringPick(req *Request, newTurn bool) (int, string) {
 	best, bestRate := -1, -1.0
 	var bestQuota quota
 	for i, m := range p.members {
-		if m.usage == nil || now.Before(m.coolUntil) || burstFullUp(m.usage, now) {
+		if m.usage == nil || now.Before(m.coolUntil) || p.lacking(i, req.Model) || burstFullUp(m.usage, now) {
 			continue
 		}
 		q, ok := weeklyQuota(m.usage, req.Model, now)

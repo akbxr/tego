@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,6 +61,25 @@ type poolMember struct {
 	rateLimited bool
 	usage       *UsageReport // last read (expiring strategy)
 	usageAt     time.Time    // when it was read, or last failed to be
+	// lacks: models the account answered 404 for, until when that is
+	// believed (Antigravity gives gemini-4-neon to some accounts only).
+	lacks map[string]time.Time
+}
+
+// lacksFor is how long an account that answered 404 for a model is not
+// asked for it again: access to a model can come later.
+const lacksFor = time.Hour
+
+// isModelMissing reports a 404: the account doesn't offer the model.
+func isModelMissing(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusNotFound
+}
+
+// lacking reports whether account i is believed not to offer model.
+// Callers hold p.mu.
+func (p *Pool) lacking(i int, model string) bool {
+	return p.now().Before(p.members[i].lacks[model])
 }
 
 func NewPool(name, strategy string, members []PoolMember) *Pool {
@@ -236,18 +256,34 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 	var lastErr error
 	var lastMsg *Message
 	tried := 0
-	announce := true // say when another account than start takes over
+	announce := true     // say when another account than the first tried takes over
+	first := -1          // the first account tried: start, unless it lacks the model
+	var missing []string // accounts that answered 404 for the model
 	// attempt streams req on account i; done is false when it hit a limit
-	// before streaming anything and now rests, so another may take over.
+	// before streaming anything and now rests, or doesn't offer the model,
+	// so another may take over.
 	attempt := func(i int) (msg *Message, err error, done bool) {
 		tried++
 		m := p.members[i]
-		if i != start && announce && p.OnSwitch != nil {
+		if first < 0 {
+			first = i
+		}
+		if i != first && announce && p.OnSwitch != nil {
 			p.OnSwitch(fmt.Sprintf("%s: switching to %s", p.name, m.Label))
 		}
 		emitted := false
+		// After 404s from others, the account that answers is named before
+		// its answer.
+		noted := len(missing) == 0 || p.OnSwitch == nil
+		note := func() {
+			if !noted {
+				noted = true
+				p.OnSwitch(fmt.Sprintf("%s: %s isn't offered on %s; using %s", p.name, req.Model, strings.Join(missing, ", "), m.Label))
+			}
+		}
 		msg, err = m.Provider.Stream(ctx, req, func(e Event) {
 			emitted = true
+			note()
 			if onEvent != nil {
 				onEvent(e)
 			}
@@ -257,10 +293,12 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 			p.current, p.sessions[req.SessionID] = i, i
 			p.lastUse[req.SessionID] = p.now()
 			m.coolUntil, m.reason, m.rateLimited = time.Time{}, "", false
+			delete(m.lacks, req.Model)
 			if p.strategy == StrategyRoundRobin && i != start {
 				p.rr = i + 1 // continue the rotation after the account that answered
 			}
 			p.mu.Unlock()
+			note()
 			return msg, nil, true
 		}
 		if emitted && ctx.Err() == nil {
@@ -268,7 +306,24 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 			p.cut[req.SessionID] = i
 			p.mu.Unlock()
 		}
-		if ctx.Err() != nil || emitted || !IsAccountLimit(err) || n == 1 {
+		if ctx.Err() != nil || emitted || n == 1 {
+			return msg, err, true
+		}
+		if isModelMissing(err) {
+			// Another account may have the model: no rest, as this one
+			// still serves others; the line on success names them all.
+			p.mu.Lock()
+			if m.lacks == nil {
+				m.lacks = map[string]time.Time{}
+			}
+			m.lacks[req.Model] = p.now().Add(lacksFor)
+			p.mu.Unlock()
+			missing = append(missing, m.Label)
+			announce = false
+			lastErr, lastMsg = err, msg
+			return msg, err, false
+		}
+		if !IsAccountLimit(err) {
 			return msg, err, true
 		}
 		d, reason := cooldown(err), truncate(firstLine(err.Error()), 100)
@@ -281,15 +336,31 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 		lastErr, lastMsg = err, msg
 		return msg, err, false
 	}
-	// Accounts not resting first, in rotation order.
-	for k := range n {
-		i := (start + k) % n
-		if p.resting(i) {
-			continue
+	// Accounts not resting first, in rotation order. Those known not to
+	// offer the model come only when no other is left: that may have
+	// changed.
+	for _, lackers := range []bool{false, true} {
+		if lackers && tried > 0 {
+			break
 		}
-		if msg, err, done := attempt(i); done {
-			return msg, err
+		for k := range n {
+			i := (start + k) % n
+			p.mu.Lock()
+			lacks := p.lacking(i, req.Model)
+			p.mu.Unlock()
+			if p.resting(i) || lacks != lackers {
+				continue
+			}
+			if msg, err, done := attempt(i); done {
+				return msg, err
+			}
 		}
+	}
+	if tried > 0 && len(missing) == tried {
+		if tried == n {
+			return lastMsg, fmt.Errorf("%s: none of the %d accounts offers %s: %w", p.name, n, req.Model, lastErr)
+		}
+		return lastMsg, fmt.Errorf("%s: %s isn't offered on %d accounts, and the other %d are limited: %w", p.name, req.Model, tried, n-tried, lastErr)
 	}
 	if tried == 0 {
 		// All rest: a rest is a guess, so the account back soonest is
@@ -396,15 +467,48 @@ func (p *Pool) Status() []AccountStatus {
 
 func (p *Pool) Strategy() string { return p.strategy }
 
-// ListModels and WebSearch use the account currently in use.
+// ListModels lists the models any account offers: accounts of one
+// provider can differ (Antigravity gives gemini-4-neon to some), and a
+// request goes to one that has the model. It fails only when every account
+// does.
 func (p *Pool) ListModels(ctx context.Context) ([]string, error) {
-	p.mu.Lock()
-	m := p.members[p.current]
-	p.mu.Unlock()
-	if l, ok := m.Provider.(ModelLister); ok {
-		return l.ListModels(ctx)
+	lists := make([][]string, len(p.members))
+	errs := make([]error, len(p.members))
+	var wg sync.WaitGroup
+	for i, m := range p.members {
+		l, ok := m.Provider.(ModelLister)
+		if !ok {
+			errs[i] = errors.New("provider cannot list models")
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lists[i], errs[i] = l.ListModels(ctx)
+		}()
 	}
-	return nil, errors.New("provider cannot list models")
+	wg.Wait()
+	seen := map[string]bool{}
+	var out []string
+	var firstErr error
+	listed := false
+	for i, ids := range lists {
+		if errs[i] != nil {
+			firstErr = cmp.Or(firstErr, errs[i])
+			continue
+		}
+		listed = true
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	if !listed {
+		return nil, firstErr
+	}
+	return out, nil // the first account's order (Anthropic's is newest first), then others' extras
 }
 
 // WebSearch starts on the account in use and moves on when it is limited.

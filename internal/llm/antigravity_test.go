@@ -176,6 +176,14 @@ func TestResolveAntigravityModel(t *testing.T) {
 		{"claude-sonnet-4-6", ThinkingOff, "claude-sonnet-4-6", `null`, 64000},
 		{"claude-sonnet-4-6", ThinkingHigh, "claude-sonnet-4-6", `{"includeThoughts":true,"thinkingBudget":16384}`, 64000},
 		{"gpt-oss-120b", ThinkingLow, "gpt-oss-120b-medium", `{"includeThoughts":true,"thinkingBudget":4096}`, 32768},
+		// Gemini 4: the model id sets the level, so none is sent.
+		{"gemini-4-neon", ThinkingOff, "gemini-4-neon-low", `{"includeThoughts":true}`, 262144},
+		{"gemini-4-neon", ThinkingMedium, "gemini-4-neon-medium", `{"includeThoughts":true}`, 262144},
+		{"Gemini-4-Neon", ThinkingXHigh, "gemini-4-neon-xhigh", `{"includeThoughts":true}`, 262144},
+		{"gemini-4-hydrogen", ThinkingMax, "gemini-4-hydrogen-xhigh", `{"includeThoughts":true}`, 262144},
+		{"gemini-4-carbon", ThinkingXHigh, "gemini-4-carbon-high", `{"includeThoughts":true}`, 262144},
+		{"gemini-4-argon", ThinkingHigh, "gemini-4-argon-high", `{"includeThoughts":true}`, 65536},
+		{"gemini-4-hydrogen-tiered-high", ThinkingHigh, "gemini-4-hydrogen-tiered-high", `{"includeThoughts":true,"thinkingLevel":"HIGH"}`, 65536},
 	}
 	for _, c := range cases {
 		got := resolveAntigravityModel(c.model, c.thinking, 0)
@@ -419,12 +427,13 @@ func TestAntigravityModelIDs(t *testing.T) {
 	  "gemini-3.5-flash-extra-low":{},"gemini-3-flash-agent":{},"gemini-3-flash":{},
 	  "gemini-3.1-pro-low":{},"gemini-pro-agent":{},"claude-opus-4-6-thinking":{},"claude-sonnet-4-6":{},
 	  "gpt-oss-120b-medium":{},"gemini-2.5-flash-thinking":{},"gemini-2.5-flash":{},"gemini-2.5-pro":{},
-	  "chat_20706":{"isInternal":true},"tab_flash_lite_preview":{},"gemini-3.1-flash-image":{},"gemini-3.5-flash-lite":{}},
+	  "chat_20706":{"isInternal":true},"tab_flash_lite_preview":{},"gemini-3.1-flash-image":{},"gemini-3.5-flash-lite":{},
+	  "gemini-4-neon-low":{},"gemini-4-neon-xhigh":{},"gemini-4-carbon-disabled":{},"gemini-4-hydrogen-high":{},"gemini-4-hydrogen-tiered-high":{},"gemini-4-hydrogen-sonar":{}},
 	  "imageGenerationModelIds":["gemini-3.1-flash-image"]}`
 	if err := json.Unmarshal([]byte(raw), &pl); err != nil {
 		t.Fatal(err)
 	}
-	want := "[claude-opus-4-6 claude-sonnet-4-6 gemini-2.5-flash gemini-3-flash gemini-3.1-pro gemini-3.5-flash gemini-3.5-flash-lite gemini-3.8-flash gpt-oss-120b]"
+	want := "[claude-opus-4-6 claude-sonnet-4-6 gemini-2.5-flash gemini-3-flash gemini-3.1-pro gemini-3.5-flash gemini-3.5-flash-lite gemini-3.8-flash gemini-4-hydrogen gemini-4-hydrogen-sonar gemini-4-hydrogen-tiered-high gemini-4-neon gpt-oss-120b]"
 	if got := fmt.Sprint(pl.ids()); got != want {
 		t.Errorf("ids = %s", got)
 	}

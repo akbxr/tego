@@ -190,6 +190,9 @@ func EffectiveThinking(p Provider, model, level string) string {
 			return e
 		}
 	case *antigravityProvider:
+		if agXHighModels[strings.ToLower(model)] {
+			return ThinkingXHigh
+		}
 		return ThinkingHigh
 	}
 	return ""

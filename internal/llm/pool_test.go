@@ -18,6 +18,16 @@ type fakeAccount struct {
 	emit  bool // emit an event before failing
 	calls int
 	ctx   context.Context // of the last call
+	// lacks: a model it answers 404 for
+	lacks string
+	ids   []string // what ListModels gives
+}
+
+func (f *fakeAccount) ListModels(context.Context) ([]string, error) {
+	if f.ids == nil {
+		return nil, errors.New(f.name + " can't list")
+	}
+	return f.ids, nil
 }
 
 func (f *fakeAccount) Name() string { return "fake" }
@@ -25,6 +35,9 @@ func (f *fakeAccount) Name() string { return "fake" }
 func (f *fakeAccount) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*Message, error) {
 	f.calls++
 	f.ctx = ctx
+	if f.lacks != "" && req.Model == f.lacks {
+		return &Message{Role: RoleAssistant}, &APIError{Status: 404, Body: "Requested entity was not found. (NOT_FOUND)"}
+	}
 	if f.emit {
 		onEvent(Event{Type: EvText, Text: "partial"})
 	}
@@ -251,6 +264,64 @@ func TestPoolWaitEndsWithTheRequest(t *testing.T) {
 	msg, err := p.Stream(ctx, prompt("s"), nil)
 	if !errors.Is(err, context.DeadlineExceeded) || msg.StopReason != "aborted" || time.Since(start) > 5*time.Second {
 		t.Fatalf("err %v, stop %q, after %v", err, msg.StopReason, time.Since(start))
+	}
+}
+
+// Antigravity offers gemini-4-neon to some accounts only: a 404 moves the
+// request on to the next account, and the accounts without the model are
+// passed over after that, while they still serve other models.
+func TestPoolFindsTheAccountWithTheModel(t *testing.T) {
+	a, b, c := &fakeAccount{name: "a", lacks: "neon"}, &fakeAccount{name: "b", lacks: "neon"}, &fakeAccount{name: "c"}
+	p := newPool(StrategyRoundRobin, a, b, c)
+	var notes []string
+	p.OnSwitch = func(s string) { notes = append(notes, s) }
+	neon := func(session string) *Request { r := prompt(session); r.Model = "neon"; return r }
+	if got := answer(t, p, neon("s1")); got != "c" {
+		t.Fatalf("answered by %q", got)
+	}
+	if len(notes) != 1 || notes[0] != "fake: neon isn't offered on a, b; using c" {
+		t.Fatalf("notes %q", notes)
+	}
+	for _, s := range []string{"s2", "s3"} { // each starts at a, after c
+		if got := answer(t, p, neon(s)); got != "c" {
+			t.Fatalf("%s answered by %q", s, got)
+		}
+	}
+	if a.calls != 1 || b.calls != 1 || len(notes) != 1 {
+		t.Fatalf("asked again: a %d, b %d, notes %q", a.calls, b.calls, notes)
+	}
+	if st := p.Status(); st[0].CoolUntil != (time.Time{}) || st[1].CoolUntil != (time.Time{}) {
+		t.Fatalf("a 404 rested an account: %+v", st)
+	}
+	other := prompt("s4")
+	other.Model = "flash"
+	if got := answer(t, p, other); got != "a" {
+		t.Fatalf("another model answered by %q", got)
+	}
+
+	// When no account has it: one request each, then the 404.
+	d, e := &fakeAccount{name: "d", lacks: "neon"}, &fakeAccount{name: "e", lacks: "neon"}
+	q := newPool(StrategyFallback, d, e)
+	_, err := q.Stream(context.Background(), neon("s"), nil)
+	if err == nil || !strings.Contains(err.Error(), "none of the 2 accounts offers neon") || !strings.Contains(err.Error(), "NOT_FOUND") || d.calls != 1 || e.calls != 1 {
+		t.Fatalf("err %v, calls %d %d", err, d.calls, e.calls)
+	}
+	// Asked again, as access may have come since.
+	if _, err := q.Stream(context.Background(), neon("s"), nil); err == nil || d.calls != 2 || e.calls != 2 {
+		t.Fatalf("again: err %v, calls %d %d", err, d.calls, e.calls)
+	}
+}
+
+func TestPoolListsEveryAccountsModels(t *testing.T) {
+	a := &fakeAccount{name: "a", ids: []string{"opus", "flash"}}
+	b := &fakeAccount{name: "b"} // can't list
+	c := &fakeAccount{name: "c", ids: []string{"flash", "neon", "opus"}}
+	ids, err := newPool(StrategyFallback, a, b, c).ListModels(context.Background())
+	if err != nil || fmt.Sprint(ids) != "[opus flash neon]" {
+		t.Fatalf("ids %v, err %v", ids, err)
+	}
+	if _, err := newPool(StrategyFallback, b, &fakeAccount{name: "d"}).ListModels(context.Background()); err == nil {
+		t.Fatal("no account listed, and no error")
 	}
 }
 
