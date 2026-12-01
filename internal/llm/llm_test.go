@@ -573,7 +573,14 @@ func TestMaxMedia(t *testing.T) {
 	if n, b := MaxMedia(pool, "claude-opus-5-5"); n != 600 || b != 30<<20 {
 		t.Errorf("anthropic pool: %d images, %d bytes", n, b)
 	}
-	if n, b := MaxMedia(&antigravityProvider{}, "gemini-3.8-flash"); n != 0 || b != 0 {
-		t.Errorf("antigravity: %d, %d", n, b)
+	// Antigravity takes 128 MiB a request: media get 100 of it.
+	if n, b := MaxMedia(&antigravityProvider{}, "gemini-3.8-flash"); n != 0 || b != 100<<20 {
+		t.Errorf("antigravity gemini: %d, %d", n, b)
+	}
+	if n, b := MaxMedia(&antigravityProvider{}, "claude-opus-4-6"); n != 600 || b != 30<<20 {
+		t.Errorf("antigravity claude: %d %d", n, b)
+	}
+	if n, b := MaxMedia(&codexProvider{}, "gpt-5"); n != 1500 || b != 400<<20 {
+		t.Errorf("codex: %d %d", n, b)
 	}
 }

@@ -142,6 +142,18 @@ func (p *antigravityProvider) Name() string { return p.name }
 // still warm after a 6 minute pause, and missing at random after seconds.
 func (p *antigravityProvider) ImplicitPrefixCache(string) bool { return true }
 
+// MaxMedia: Antigravity refuses a request body over 128 MiB ("Request
+// payload size exceeds the limit: 134217728 bytes"), which a long session
+// of 2.5 MB screenshots reached at 168 of them. Media inlined as base64
+// may take 100 MiB of it, leaving the rest for the text. Claude models
+// keep Anthropic's limits.
+func (p *antigravityProvider) MaxMedia(model string) (images, bytes int) {
+	if resolveAntigravityModel(model, "", 0).claude {
+		return 600, 30 << 20
+	}
+	return 0, 100 << 20
+}
+
 // TakesVideo: the Gemini models take video files; Claude and GPT-OSS on
 // Antigravity don't.
 func (p *antigravityProvider) TakesVideo(model string) bool {

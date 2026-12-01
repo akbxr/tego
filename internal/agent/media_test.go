@@ -157,6 +157,66 @@ func TestMediaBudget(t *testing.T) {
 	}
 }
 
+// A model that watches videos as files gets them in the request: they
+// count toward its byte limit with the images, and the oldest go first,
+// a video as one. Antigravity refused a session of 136 MB of screenshots
+// ("Request payload size exceeds the limit: 134217728 bytes") on every
+// request after.
+type mediaBytesProvider struct {
+	videoProvider
+	bytes int
+	sent  []int // media bytes per request
+}
+
+func (p *mediaBytesProvider) MaxMedia(string) (int, int) { return 0, p.bytes }
+
+func (p *mediaBytesProvider) Stream(ctx context.Context, req *llm.Request, ev func(llm.Event)) (*llm.Message, error) {
+	n := 0
+	for _, m := range req.Messages {
+		for _, b := range m.Blocks {
+			n += len(b.Data)
+			for _, img := range b.Images {
+				n += len(img.Data)
+			}
+		}
+	}
+	p.sent = append(p.sent, n)
+	if n > p.bytes {
+		return nil, &llm.APIError{Provider: "fake", Status: 400, Body: "Request payload size exceeds the limit"}
+	}
+	return p.videoProvider.Stream(ctx, req, ev)
+}
+
+func TestMediaBudgetCountsVideos(t *testing.T) {
+	vid := llm.Block{Type: llm.BlockVideo, MediaType: "video/mp4", Data: strings.Repeat("v", 600)}
+	shot := func(i int) llm.Block {
+		return llm.Block{Type: llm.BlockImage, MediaType: "image/png", Data: fmt.Sprintf("%03d", i) + strings.Repeat("i", 97)}
+	}
+	h := []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: "copy the moves of [Video #1: /dl/fight.mp4]"}, vid}}}
+	for i := range 6 {
+		id := fmt.Sprintf("s%d", i)
+		h = append(h,
+			llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Type: llm.BlockToolUse, ID: id, Name: "screenshot", Input: []byte(`{}`)}}},
+			llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockToolResult, ToolUseID: id, Content: "screenshot", Images: []llm.Block{shot(i)}}}})
+	}
+	prov := &mediaBytesProvider{bytes: 1000} // 600 + 6×100 = 1200
+	ui := &infoUI{}
+	a := &Agent{Provider: prov, UI: ui, Model: "gemini-4-neon", Messages: h}
+	if err := a.Run(context.Background(), "next move"); err != nil {
+		t.Fatalf("refused: %v (sent %v)", err, prov.sent)
+	}
+	sent := prov.last.Messages
+	if prov.sent[0] != 600 || sent[0].Blocks[1].Text != "[video elided: /dl/fight.mp4; read it again if needed]" {
+		t.Fatalf("sent %v bytes, first message %+v", prov.sent, sent[0].Blocks[1:])
+	}
+	if len(ui.infos) != 1 || !strings.Contains(ui.infos[0], "7 images, videos and sound files in the context, more than gemini-4-neon takes in one request: the oldest 1 are left out") {
+		t.Fatalf("notices %q", ui.infos)
+	}
+	if a.Messages[0].Blocks[1].Data != vid.Data {
+		t.Fatal("the history lost the video")
+	}
+}
+
 // A history already over the limit, as the subagent's that Anthropic
 // refused, goes through on the next request.
 func TestMediaBudgetRevivesRefusedHistory(t *testing.T) {
