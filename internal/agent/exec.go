@@ -227,6 +227,9 @@ func (a *Agent) prepare(ctx context.Context, call llm.Block) (tools.Tool, llm.Bl
 	res := llm.Block{Type: llm.BlockToolResult, ToolUseID: call.ID, IsError: true}
 	if ctx.Err() != nil {
 		res.Content = "aborted by user"
+		if timeUp(ctx) {
+			res.Content = fmt.Sprintf("This %s call did not run: your time limit was reached.", call.Name)
+		}
 		return nil, res, false
 	}
 	if a.turnDeclined() {

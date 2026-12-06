@@ -30,6 +30,8 @@ var builtinCommands = []struct{ name, icon, help string }{
 	{"permissions", "⛉", "Which tool calls wait for your approval: /permissions [yolo|edits|ask]"},
 	{"tree", "⑂", "Navigate the session tree (switch branches)"},
 	{"extensions", "◆", "Extensions: what runs, with its tools and commands; /extensions trust runs the project's"},
+	// agent before agents: "/agent" and enter takes the first match.
+	{"agent", "⚑", "Run this session as a defined agent, such as an orchestrator: /agent [name|none]; its instructions, tools and model apply"},
 	{"agents", "⧉", "Show what a subagent of the latest task did (also ←← on an empty editor); /agents defined lists agents/*.md"},
 	{"fork", "⑂", "New session from before a chosen prompt"},
 	{"clone", "⧉", "Duplicate the current session into a new one"},
@@ -792,6 +794,8 @@ func (a *app) command(line string, done chan<- error) bool {
 		a.rewindCommand()
 	case "extensions", "ext":
 		a.extensionsCommand(strings.TrimSpace(args))
+	case "agent":
+		a.agentCommand(args)
 	case "agents":
 		if strings.TrimSpace(args) == "defined" {
 			a.listAgentDefs()

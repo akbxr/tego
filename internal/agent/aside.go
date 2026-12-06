@@ -106,7 +106,7 @@ func (a *Agent) AsideRequest(ctx context.Context, question string, busy bool) (*
 		if sent != nil && sent.Model == a.Model {
 			req = *sent // its system prompt and tools are the ones cached
 		} else {
-			req = llm.Request{Model: a.Model, System: a.System, Tools: a.toolDefs(), SessionID: a.SessionID, LongCache: a.LongCache}
+			req = llm.Request{Model: a.Model, System: a.system(), Tools: a.toolDefs(), SessionID: a.SessionID, LongCache: a.LongCache}
 		}
 		req.Thinking, req.Fast, req.MaxTokens = a.Thinking, a.Fast, a.MaxOutputTokens
 		msgs := make([]llm.Message, len(a.Messages))

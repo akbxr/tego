@@ -96,7 +96,7 @@ func (t *toolSearch) ReadOnly() bool { return true }
 func (t *toolSearch) Def() llm.Tool {
 	counts := map[string]int{}
 	var servers []string
-	for _, tl := range t.a.Dynamic() {
+	for _, tl := range t.a.dynamic() {
 		s := mcpServer(tl.Def().Name)
 		if counts[s] == 0 {
 			servers = append(servers, s)
@@ -140,7 +140,7 @@ func (t *toolSearch) RunRefs(_ context.Context, input json.RawMessage) (string, 
 	if in.Limit <= 0 {
 		in.Limit = 5
 	}
-	catalog := t.a.Dynamic()
+	catalog := t.a.dynamic()
 	q := strings.ToLower(strings.TrimSpace(in.Query))
 
 	// A server name lists its tools without loading them all.

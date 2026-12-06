@@ -22,6 +22,11 @@ type Background struct {
 	// OnDone is called on a task's goroutine when it ends (not when Reset or
 	// Close stopped it).
 	OnDone func(id string)
+	// Wakes says that the report of a task that ends while the session is
+	// idle starts a turn (the terminal, tego -p), so the model is told to
+	// end its turn rather than hold it open in a task_status wait. False
+	// where a report waits for the user's next prompt (tego acp).
+	Wakes bool
 
 	mu     sync.Mutex
 	ctx    context.Context
@@ -77,8 +82,12 @@ func (b *Background) start(t *TaskTool, specs []taskSpec, defs []*AgentDef, mode
 		}()
 	}
 	b.pruneLocked()
-	return fmt.Sprintf("Started in the background: %s. You and the user can go on; each report comes in a message when its task ends "+
+	msg := fmt.Sprintf("Started in the background: %s. You and the user can go on; each report comes in a message when its task ends "+
 		"(task_status checks, waits for, messages or cancels them). Don't do their work yourself meanwhile.", strings.Join(started, ", "))
+	if b.Wakes {
+		msg += " With nothing else to do until then, end your turn: a report starts your next one."
+	}
+	return msg
 }
 
 func (b *Background) initLocked() {
@@ -369,6 +378,48 @@ func (b *Background) Wait(ctx context.Context, ids []string, d time.Duration) er
 	}
 }
 
+// WaitAny waits until one of the tasks in ids (none: of all) has a report
+// to hand over, none of them runs any more, d passed (<= 0: no limit) or
+// ctx is done. A report that already waits ends it at once.
+func (b *Background) WaitAny(ctx context.Context, ids []string, d time.Duration) error {
+	if b == nil {
+		return nil
+	}
+	var timeout <-chan time.Time
+	if d > 0 {
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		timeout = tm.C
+	}
+	for {
+		b.mu.Lock()
+		ready, running := false, false
+		for _, bt := range b.tasks {
+			switch {
+			case len(ids) > 0 && !contains(ids, bt.id):
+			case !bt.ended:
+				running = true
+			case !bt.delivered && !bt.dropped:
+				ready = true
+			}
+		}
+		change := b.change
+		b.mu.Unlock()
+		if ready || !running {
+			return nil
+		}
+		select {
+		case <-change:
+		case <-timeout:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tools.Wake(ctx):
+			return nil
+		}
+	}
+}
+
 // Cancel stops the tasks in ids that still run; their reports say so.
 // unknown are the ids of no task.
 func (b *Background) Cancel(ids []string) (stopped int, unknown []string) {
@@ -496,20 +547,47 @@ func contains(list []string, s string) bool {
 }
 
 // TaskStatusTool checks on, waits for and cancels background tasks.
-type TaskStatusTool struct{ BG *Background }
+type TaskStatusTool struct {
+	BG *Background
+	// Parent is the session's agent, whose prompt cache a wait must not
+	// outlast; nil: waits go up to taskWaitMax.
+	Parent  *Agent
+	longest time.Duration // tests: waitMax
+}
 
-// taskWaitMax caps one task_status wait.
-const taskWaitMax = 600
+// taskWaitMax caps one task_status wait where the cache's life is unknown.
+const taskWaitMax = 10 * time.Minute
+
+// waitMax is the longest one wait goes: a little less than the prompt
+// cache lasts (55 minutes of an hour, 4.5 of 5). The request after a wait
+// reads the whole conversation again; past the cache's life it pays full
+// price for it, which for a long session is more than the requests a
+// shorter wait adds.
+func (t *TaskStatusTool) waitMax() time.Duration {
+	if t.longest > 0 {
+		return t.longest
+	}
+	if t.Parent == nil {
+		return taskWaitMax
+	}
+	ttl := t.Parent.cacheTTL()
+	return ttl - max(ttl/12, 30*time.Second)
+}
 
 func (t *TaskStatusTool) Def() llm.Tool {
+	when := "use it only when you can't go on without them. "
+	if t.BG != nil && t.BG.Wakes {
+		when = "a wait holds your turn open and costs a request each time it returns, so use it only when your turn has to go on right after. " +
+			"With nothing else to do, end your turn instead: a report starts your next one. "
+	}
 	return llm.Tool{
 		Name: "task_status",
 		Description: "Check on the background tasks (task with background: true): their state, and the reports of those that ended and you haven't seen. " +
-			"Without ids, all of this session's. wait: seconds to wait for them (without ids, all running ones) to end, up to 600; use it only when you can't go on without them. " +
+			fmt.Sprintf("Without ids, all of this session's. wait: seconds to wait until one of them (without ids, of the running ones) ends, up to %d; ", int(t.waitMax()/time.Second)) + when +
 			"cancel: true stops the tasks in ids. " +
 			"message: sends text to the running tasks in ids, which read it before their next request: to correct or narrow a task without stopping it and losing its work.",
 		Schema: json.RawMessage(`{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"description":"task ids, like t1"},` +
-			`"wait":{"type":"number","description":"seconds to wait for them to end"},"cancel":{"type":"boolean","description":"stop the tasks in ids"},` +
+			`"wait":{"type":"number","description":"seconds to wait until one of them ends"},"cancel":{"type":"boolean","description":"stop the tasks in ids"},` +
 			`"message":{"type":"string","description":"text for the running tasks in ids"}}}`),
 	}
 }
@@ -560,10 +638,14 @@ func (t *TaskStatusTool) Run(ctx context.Context, input json.RawMessage) (string
 		head = append(head, fmt.Sprintf("Stopped %d task(s).", n))
 		_ = b.Wait(ctx, in.IDs, 10*time.Second) // let them end, so their state shows
 	} else if in.Wait > 0 {
-		if err := b.Wait(ctx, in.IDs, time.Duration(min(in.Wait, taskWaitMax)*float64(time.Second))); err != nil {
+		d, longest := time.Duration(in.Wait*float64(time.Second)), t.waitMax()
+		if err := b.WaitAny(ctx, in.IDs, min(d, longest)); err != nil {
 			return "", err
 		}
 		woken = tools.Woken(ctx)
+		if d > longest && !woken && !b.Pending() && b.running(in.IDs) {
+			head = append(head, fmt.Sprintf("Waited %s, as long as one wait goes: a longer one would outlast the prompt cache.", fmtLimit(longest)))
+		}
 	}
 	b.mu.Lock()
 	var rows []string
@@ -623,7 +705,11 @@ func (bt *bgTask) rowLocked() string {
 		if end.IsZero() {
 			end = time.Now()
 		}
-		parts = append(parts, end.Sub(s.Started).Round(time.Second).String())
+		took := end.Sub(s.Started).Round(time.Second).String()
+		if s.Limit > 0 && !bt.ended {
+			took += " of " + fmtLimit(s.Limit)
+		}
+		parts = append(parts, took)
 	}
 	if s.Tools > 0 {
 		parts = append(parts, fmt.Sprintf("%d tool calls", s.Tools))

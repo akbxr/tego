@@ -60,7 +60,7 @@ func (a *Agent) EstimateContext() int {
 }
 
 func (a *Agent) overheadTokens() int {
-	n := len(a.System)
+	n := len(a.system())
 	for _, t := range a.toolDefs() {
 		if !t.Deferred { // deferred schemas load only when referenced
 			n += len(t.Name) + len(t.Description) + len(t.Schema)

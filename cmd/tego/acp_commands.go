@@ -165,6 +165,14 @@ var acpCommands = []acpCommand{
 			stats.Summary(&b, rep, false)
 			return slashResult{reply: fence(b.String()) + "\n`tego stats serve` opens the dashboard."}
 		}},
+	{"agent", "Run this session as a defined agent (agents/<name>.md), such as an orchestrator: its instructions, tools and model apply; none ends it", "name or none",
+		func(sess *acpSession, _ context.Context, args string) slashResult {
+			reply, changed := sess.app.agentReply(strings.TrimSpace(args))
+			if changed { // its model and effort may be the session's now
+				sess.notify(acp.ConfigOptionUpdate{SessionUpdate: "config_option_update", ConfigOptions: sess.configOptions()})
+			}
+			return slashResult{reply: reply}
+		}},
 	{"mcp", "MCP server status and tool counts; trust runs the project's untrusted ones", "trust", func(sess *acpSession, _ context.Context, args string) slashResult {
 		var prefix string
 		if args == "trust" {

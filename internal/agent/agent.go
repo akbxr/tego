@@ -53,9 +53,14 @@ type Agent struct {
 	// FastActive says whether the last response actually ran fast.
 	Fast, FastActive bool
 	System           string
-	Tools            []tools.Tool
-	Dynamic          func() []tools.Tool // extra tools that may change between requests (MCP); goroutine-safe
-	Hooks            ToolHooks           // see every tool call before and after (extensions); nil: none
+	// Role is the agent definition the session runs as (tego --agent); nil:
+	// none. Its instructions follow System in every request, and its tools
+	// and disallowedTools limit Tools and Dynamic, and the agents its tasks
+	// may run as (role.go). Subagents don't inherit it. Set between turns.
+	Role    *AgentDef
+	Tools   []tools.Tool
+	Dynamic func() []tools.Tool // extra tools that may change between requests (MCP); goroutine-safe
+	Hooks   ToolHooks           // see every tool call before and after (extensions); nil: none
 	// MCPTools says when Dynamic tools are deferred behind tool_search
 	// instead of sent with every request: "lazy" always, "eager" never,
 	// "" or "auto" where the provider loads deferred tools itself (Claude),
@@ -76,7 +81,11 @@ type Agent struct {
 	Notices func() string
 	// Jobs lets tools run long work in the background (an MCP server's
 	// task); nil, as in subagents: their calls wait for it.
-	Jobs     tools.Jobs
+	Jobs tools.Jobs
+	// Waits reports that work the session started still runs and starts its
+	// next turn when it ends (background tasks in the terminal): a turn that
+	// ends with todos open is then waiting, not stopping. nil: never.
+	Waits    func() bool
 	Subagent bool // a task subagent (labelled as such to the provider)
 	// Plan, when set and true, is plan mode (plan.go): shared with the UI,
 	// which toggles it between turns, and with subagents.
@@ -119,12 +128,15 @@ type Agent struct {
 
 	ContextWindow  int
 	AutoCompact    bool
-	CompactPercent int       // auto-compact above this % of the window; 0 = default (window - max(15%, 16k))
-	KeepRecent     int       // tokens kept verbatim when compacting; 0 = 20k
-	IdleCompactAt  int       // after a break the cache did not survive, compact above this many tokens (idle.go); 0 = never
-	MaxTurns       int       // 0 = unlimited
-	Watchdog       *Watchdog // a subagent's progress checks (watchdog.go); nil: none
-	UI             UI
+	CompactPercent int // auto-compact above this % of the window; 0 = default (window - max(15%, 16k))
+	KeepRecent     int // tokens kept verbatim when compacting; 0 = 20k
+	IdleCompactAt  int // after a break the cache did not survive, compact above this many tokens (idle.go); 0 = never
+	MaxTurns       int // 0 = unlimited
+	// MaxTime is how long one run of a subagent may take (timelimit.go);
+	// 0 = unlimited.
+	MaxTime  time.Duration
+	Watchdog *Watchdog // a subagent's progress checks (watchdog.go); nil: none
+	UI       UI
 
 	mu      sync.Mutex
 	Total   llm.Usage
@@ -200,14 +212,12 @@ type Agent struct {
 // changes. Other providers get the MCP tools activated so far. Recomputed
 // per request, so servers that connect late become available.
 func (a *Agent) toolList() (list []tools.Tool, deferFrom int) {
-	if a.Dynamic == nil {
-		return a.Tools, len(a.Tools)
-	}
-	dyn := a.Dynamic()
+	static := a.Role.filterTools(a.Tools)
+	dyn := a.dynamic()
 	if len(dyn) == 0 {
-		return a.Tools, len(a.Tools)
+		return static, len(static)
 	}
-	out := a.Tools[:len(a.Tools):len(a.Tools)]
+	out := static[:len(static):len(static)]
 	if !a.lazy(dyn) {
 		out = append(out, dyn...)
 		return out, len(out)
@@ -253,12 +263,10 @@ func (a *Agent) tool(name string) tools.Tool {
 	}
 	// A deferred MCP tool called by name (seen in an earlier search, or a
 	// resumed session): resolve it from the catalog and keep it loaded.
-	if a.Dynamic != nil {
-		for _, t := range a.Dynamic() {
-			if t.Def().Name == name {
-				a.activate(name)
-				return t
-			}
+	for _, t := range a.dynamic() {
+		if t.Def().Name == name {
+			a.activate(name)
+			return t
 		}
 	}
 	return nil
@@ -382,6 +390,7 @@ func (a *Agent) loop(ctx context.Context) error {
 		return ErrNoModel
 	}
 	a.keepAliveReport()
+	limit := a.startTimeLimit()
 	for turn := 1; ; turn++ {
 		if a.MaxTurns > 0 && turn > a.MaxTurns {
 			return fmt.Errorf("stopped after %d turns", a.MaxTurns)
@@ -396,9 +405,14 @@ func (a *Agent) loop(ctx context.Context) error {
 		if a.Subagent && a.MaxTurns > 0 && turn == a.MaxTurns {
 			final = fmt.Errorf("stopped at its limit of %d turns; its report says what is left", a.MaxTurns)
 			a.remind(lastTurnNote)
+		} else if note := limit.last(a.now()); note != "" {
+			final = fmt.Errorf("stopped at its time limit of %s; its report says what is left", fmtLimit(limit.max))
+			a.remind(note)
 		} else if stop, why := a.watchdogTurn(ctx, turn); stop {
 			final = fmt.Errorf("stopped by the watchdog, no progress: %s; its report says what is left", why)
 			a.remind("A second check found no real progress: " + why + ". " + lastResponseNote)
+		} else if note := limit.wrapUp(a.now()); note != "" {
+			a.remind(note)
 		}
 		if a.Notices != nil {
 			if n := a.Notices(); n != "" {
@@ -446,7 +460,7 @@ func (a *Agent) loop(ctx context.Context) error {
 			class = llm.ClassSubagent
 		}
 		req := &llm.Request{
-			Model: a.Model, System: a.System, Messages: a.Messages, Tools: a.toolDefs(),
+			Model: a.Model, System: a.system(), Messages: a.Messages, Tools: a.toolDefs(),
 			Thinking: a.Thinking, SessionID: a.SessionID, LongCache: a.LongCache, Class: class,
 			ClearToolResults: a.clearPolicy(), Fast: a.Fast, MaxTokens: a.MaxOutputTokens,
 		}
@@ -549,7 +563,7 @@ func (a *Agent) loop(ctx context.Context) error {
 				a.UI.OnInfo("response hit the output token limit while writing a tool call; that call was not run")
 			}
 		}
-		results := a.runCalls(ctx, calls)
+		results := limit.run(ctx, func(ctx context.Context) []llm.Block { return a.runCalls(ctx, calls) })
 		a.cutCall = ""
 		a.trackEdits(calls, results)
 		stuckErr := a.checkStuck(calls, results)

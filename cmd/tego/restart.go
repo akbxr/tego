@@ -13,7 +13,7 @@ import (
 
 // /restart starts tego again on the same session: on the binary installed
 // now, with config.json as it is now. The session's model, thinking level,
-// permission mode, fast mode and worktree go with it; background tasks and
+// permission mode, fast mode, agent and worktree go with it; background tasks and
 // shells stop (an ended subagent can be resumed after it, from the session
 // file).
 
@@ -57,6 +57,11 @@ func (a *app) restartArgs() []string {
 	}
 	if a.ag.Fast {
 		args = append(args, "--fast")
+	}
+	if r := a.roleName(); r != "" {
+		args = append(args, "--agent", r)
+	} else if a.cfg.Agent != "" { // /agent none, over the config's
+		args = append(args, "--agent", "none")
 	}
 	if a.noSession {
 		args = append(args, "--no-session")
@@ -164,7 +169,7 @@ func binaryVersion(path string) string {
 
 // sessionKeys are the config keys that are a new session's defaults: a
 // restart keeps the session's own (another session's /model writes model).
-var sessionKeys = map[string]bool{"model": true, "thinking": true, "fast": true, "permissions": true}
+var sessionKeys = map[string]bool{"model": true, "thinking": true, "fast": true, "permissions": true, "agent": true}
 
 // configChanged lists the config keys a restart would apply.
 func (a *app) configChanged() string {

@@ -39,7 +39,7 @@ import (
 )
 
 type entry struct {
-	Type    string `json:"type"` // header | message | compaction | title | goal | leaf | blob | subagent
+	Type    string `json:"type"` // header | message | compaction | title | goal | agent | leaf | blob | subagent
 	ID      string `json:"id,omitempty"`
 	Parent  string `json:"parent,omitempty"`
 	Time    int64  `json:"ts,omitempty"`
@@ -54,6 +54,8 @@ type entry struct {
 	Title string `json:"title,omitempty"`
 	// goal: the /goal condition set ("" once it is cleared)
 	Goal string `json:"goal,omitempty"`
+	// agent: the agent the session runs as ("" once it runs as none)
+	Agent string `json:"agent,omitempty"`
 	// blob: a media block's Data, referenced by its sha256
 	SHA  string `json:"sha,omitempty"`
 	Data string `json:"data,omitempty"`
@@ -122,6 +124,7 @@ type Session struct {
 	subs   []*subRecord       // subagent records, in file order (under mu)
 	Title  string             // generated title ("" = none yet)
 	goal   string             // the /goal condition (under mu)
+	agent  string             // the agent the session runs as (under mu)
 	Cwd    string             // working directory the session was started in ("" in files without a header)
 	ForkOf string             // id of the session this one was forked or cloned from ("" = none)
 }
@@ -294,6 +297,7 @@ type lightEntry struct {
 	ForkOf  string        `json:"fork_of"`
 	Title   string        `json:"title"`
 	Goal    string        `json:"goal"`
+	Agent   string        `json:"agent"`
 	SHA     string        `json:"sha"`
 	Message *outlineEntry `json:"message"`
 	// subagent: all but its history
@@ -399,6 +403,8 @@ func load(path string) (*Session, error) {
 			s.Title = e.Title
 		case "goal":
 			s.goal = e.Goal
+		case "agent":
+			s.agent = e.Agent
 		case "subagent":
 			if e.ID != "" && e.Key != "" {
 				s.subs = append(s.subs, &subRecord{id: e.ID, key: e.Key, prev: e.Prev, anchor: e.Parent, from: e.From,
@@ -744,6 +750,33 @@ func (s *Session) SetGoal(cond string) error {
 	s.mu.Unlock()
 	_, _, err := s.write(entry{Type: "goal", Goal: cond, Time: time.Now().Unix()})
 	return err
+}
+
+// SetAgent records the agent the session runs as (tego --agent), "" when
+// it runs as none, so a resumed session goes on as that agent.
+func (s *Session) SetAgent(name string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.agent == name {
+		s.mu.Unlock()
+		return nil
+	}
+	s.agent = name
+	s.mu.Unlock()
+	_, _, err := s.write(entry{Type: "agent", Agent: name, Time: time.Now().Unix()})
+	return err
+}
+
+// Agent is the agent the session runs as, "" if none.
+func (s *Session) Agent() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agent
 }
 
 // Goal is the /goal condition set, "" if none.

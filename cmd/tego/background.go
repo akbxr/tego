@@ -16,10 +16,13 @@ import (
 // setupBackground lets the agent run task subagents in the background
 // (task with background: true) and adds task_status.
 func (a *app) setupBackground(task *agent.TaskTool) {
-	a.bg = &agent.Background{OnDone: a.backgroundDone}
+	// Wakes: a report that comes while the session is idle starts a turn
+	// (the REPL, and tego -p before it exits), so a turn needn't wait for it.
+	a.bg = &agent.Background{OnDone: a.backgroundDone, Wakes: true}
 	a.bgDone = make(chan struct{}, 1)
 	a.footerBG.Store(a.bg)
 	task.Background = a.bg
+	a.ag.Waits = func() bool { return a.bg.Wakes && a.bg.Running() > 0 }
 	a.ag.Jobs = a.bg.Jobs(a.ag) // an MCP server's long task goes on in the background too
 	shells := a.ag.Notices
 	a.ag.Notices = func() string {

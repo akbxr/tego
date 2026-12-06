@@ -50,6 +50,7 @@ type statusBar struct {
 	shellPort func() string // the one running shell's ":3000", or ""
 	plan      func() bool   // plan mode is on
 	goal      func() string // the /goal segment, "" without one
+	role      func() string // the agent the session runs as, "" if none
 }
 
 func newStatusBar(c palette, cwd string, ic iconSet) *statusBar {
@@ -131,6 +132,11 @@ func (b *statusBar) status(width int) []string {
 		}
 	}
 	parts = append(parts, c.cyan+"◆ "+s.model+c.reset)
+	if b.role != nil {
+		if r := b.role(); r != "" {
+			parts = append(parts, c.magenta+"⚑ "+r+c.reset)
+		}
+	}
 	parts = append(parts, c.blue+b.icons.folder+" "+b.cwd+c.reset)
 	if s.git != "" {
 		parts = append(parts, s.git)

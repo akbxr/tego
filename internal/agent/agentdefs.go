@@ -8,24 +8,30 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/akbxr/tego/internal/llm"
 	"github.com/akbxr/tego/internal/tools"
 )
 
-// AgentDef is a subagent defined in a markdown file, in Claude Code's
+// AgentDef is an agent defined in a markdown file, in Claude Code's
 // format: agents/<name>.md with name, description, tools and model in its
 // frontmatter and its instructions as the body. The task tool runs a task
-// as one with "agent": "<name>".
+// as one with "agent": "<name>", and a session runs as one with tego
+// --agent <name> (Agent.Role).
 type AgentDef struct {
 	Name, Description, Path string
 	Prompt                  string   // the body: what the agent is and does
-	Tools                   []string // tool names it may use; nil: all of a subagent's
+	Tools                   []string // tool names it may use; nil: all there are
 	Disallowed              []string // tool names it may not use (applied after Tools)
 	Model                   string   // "", "inherit", an alias (sonnet, opus, haiku), "small", a subagent_models name, or provider/model
 	Thinking                string   // from effort
 	MaxTurns                int
-	Worktree                bool // isolation: worktree
+	MaxTime                 time.Duration // maxMinutes: a subagent's wall-clock limit; 0: the task tool's
+	Worktree                bool          // isolation: worktree
+	// InitialPrompt starts a session that runs as the agent (initialPrompt),
+	// before what the user typed.
+	InitialPrompt string
 }
 
 func agentDirs(home, cwd string) []string {
@@ -88,6 +94,10 @@ func parseAgentDef(path string) (AgentDef, bool) {
 		d.Name = strings.TrimSuffix(filepath.Base(path), ".md")
 	}
 	d.MaxTurns, _ = strconv.Atoi(strings.TrimSpace(fm["maxTurns"]))
+	if m, err := strconv.ParseFloat(strings.TrimSpace(fm["maxMinutes"]), 64); err == nil && m > 0 {
+		d.MaxTime = time.Duration(m * float64(time.Minute))
+	}
+	d.InitialPrompt = strings.TrimSpace(fm["initialPrompt"])
 	if !slices.Contains(llm.ThinkingLevels, d.Thinking) {
 		d.Thinking = "" // a level tego doesn't know: the session's
 	}
@@ -101,14 +111,30 @@ func parseAgentDef(path string) (AgentDef, bool) {
 }
 
 // fmList is a frontmatter list: "Read, Grep", "[Read, Grep]" or a YAML
-// list (which splitFrontmatter joins with commas); nil if empty.
+// list (which splitFrontmatter joins with commas); nil if empty. What is
+// in parentheses stays one item: "Agent(writer, critic), Read".
 func fmList(v string) []string {
 	v = strings.TrimSpace(strings.Trim(strings.TrimSpace(v), "[]"))
 	var out []string
-	for _, s := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' }) {
-		if s = strings.Trim(s, `"'`); s != "" {
+	depth, start := 0, 0
+	item := func(end int) {
+		if s := strings.Trim(strings.TrimSpace(v[start:end]), `"'`); s != "" {
 			out = append(out, s)
 		}
+		start = end + 1
+	}
+	for i, r := range v {
+		switch {
+		case r == '(':
+			depth++
+		case r == ')' && depth > 0:
+			depth--
+		case depth == 0 && (r == ',' || r == ' '):
+			item(i)
+		}
+	}
+	if start < len(v) {
+		item(len(v))
 	}
 	return out
 }
@@ -117,13 +143,52 @@ func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// claudeToolNames maps Claude Code's tool names to tego's. Tools tego's
-// subagents don't have (TodoWrite, Task, ...) map to nothing.
+// claudeToolNames maps Claude Code's tool names to tego's. Those of the
+// session's tools (Agent, TodoWrite) match nothing in a subagent, which
+// has no such tool. A tool's own name in tego matches too (toolMatches).
 var claudeToolNames = map[string][]string{
 	"read": {"read"}, "write": {"write"}, "edit": {"edit"}, "multiedit": {"edit"},
 	"bash": {"bash", "bash_output"}, "grep": {"grep"}, "glob": {"glob"}, "ls": {"glob"},
 	"websearch": {"web_search"}, "webfetch": {"read"}, // read fetches http(s) URLs
-	"bash_output": {"bash_output"}, "web_search": {"web_search"},
+	// A session that runs as an agent: task comes with task_status, and
+	// checkpoint with rewind.
+	"agent": {"task", "task_status"}, "task": {"task", "task_status"},
+	"todowrite": {"todo"}, "checkpoint": {"checkpoint", "rewind"},
+}
+
+// spawnTools are the names an agent's tools give the task tool by.
+var spawnTools = map[string]bool{"agent": true, "task": true}
+
+// generalAgents name the subagent without a definition in an Agent(...)
+// list, as Claude Code's built-in one is called.
+var generalAgents = map[string]bool{"general-purpose": true, "general": true}
+
+// spawns is which agents a session that runs as d may give tasks to, from
+// its tools: "Agent" (or no tools list) any, "Agent(writer, critic)" those
+// only. limited: only names; general: a task without an agent may run too
+// (Agent(writer, general-purpose)).
+func (d *AgentDef) spawns() (names []string, limited, general bool) {
+	if d == nil || d.Tools == nil {
+		return nil, false, true
+	}
+	for _, p := range d.Tools {
+		base, args, listed := strings.Cut(p, "(")
+		if !spawnTools[strings.ToLower(base)] {
+			continue
+		}
+		if !listed {
+			return nil, false, true
+		}
+		limited = true
+		for _, n := range fmList(strings.TrimSuffix(strings.TrimSpace(args), ")")) {
+			if generalAgents[strings.ToLower(n)] {
+				general = true
+			} else if !slices.Contains(names, n) {
+				names = append(names, n)
+			}
+		}
+	}
+	return names, limited, general || !limited
 }
 
 // allowOnly are the Claude Code tools whose tego tool does more than they
@@ -153,6 +218,9 @@ func toolMatches(name string, patterns []string, deny bool) bool {
 			if deny && allowOnly[p] {
 				continue
 			}
+			if p == name { // tego's own name for it: todo, session_start, an extension's tool
+				return true
+			}
 			for _, n := range claudeToolNames[p] {
 				if n == name {
 					return true
@@ -171,7 +239,11 @@ func (d *AgentDef) allowsTool(name string) bool {
 	return !toolMatches(name, d.Disallowed, true)
 }
 
+// filterTools is ts without the tools d doesn't allow (nil d: all of ts).
 func (d *AgentDef) filterTools(ts []tools.Tool) []tools.Tool {
+	if d == nil || d.Tools == nil && d.Disallowed == nil {
+		return ts
+	}
 	out := ts[:0:0]
 	for _, t := range ts {
 		if d.allowsTool(t.Def().Name) {
@@ -192,6 +264,9 @@ func (d *AgentDef) apply(sub *Agent) {
 	if d.MaxTurns > 0 { // above or below subagent_max_turns
 		sub.MaxTurns = d.MaxTurns
 	}
+	if d.MaxTime > 0 {
+		sub.MaxTime = d.MaxTime
+	}
 	if d.Thinking != "" {
 		sub.Thinking = d.Thinking
 	}
@@ -203,4 +278,14 @@ func (d *AgentDef) systemPrompt(base string) string {
 		return base
 	}
 	return base + "\n\n# Your role: " + d.Name + "\n" + d.Prompt
+}
+
+// sessionPrompt is the system prompt of a session that runs as d (nil:
+// base): tego's own, then d's instructions, which hold where the two differ.
+func (d *AgentDef) sessionPrompt(base string) string {
+	if d == nil || d.Prompt == "" {
+		return base
+	}
+	return base + "\n\n# Your role: " + d.Name + "\nThis session runs as the agent " + d.Name +
+		". Its instructions follow; where they differ from the general rules above, they hold.\n\n" + d.Prompt
 }

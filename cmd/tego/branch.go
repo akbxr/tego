@@ -376,6 +376,7 @@ func (a *app) switchToCopy(hist []llm.Message) error {
 	}
 	a.closeSession()
 	a.setSession(s)
+	_ = s.SetAgent(a.roleName()) // the copy goes on as the same agent
 	a.ag.SessionID = uuid4()
 	a.ag.SetHistory(hist)
 	return nil

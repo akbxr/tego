@@ -94,6 +94,7 @@ Usage:
 
 Flags:
   -m, --model provider/model      e.g. anthropic/claude-sonnet-4-5, openai-codex/gpt-5, ollama/qwen3
+      --agent name                run the session as a defined agent (agents/<name>.md), e.g. an orchestrator; none: as no agent
   --fast                          fast mode (Claude Opus 4.8+): faster output, twice the price
   --permissions yolo|edits|ask    which tool calls wait for your approval (default yolo: none)
   -t, --thinking off|low|medium|high|xhigh|max
@@ -109,6 +110,8 @@ Config: ~/.tego/config.json (TEGO_HOME overrides ~/.tego)`
 
 type options struct {
 	model, thinking, resume string
+	agent                   string // --agent: the agent the session runs as ("" with agentSet: none)
+	agentSet                bool
 	permissions             string
 	print, cont, noSession  bool
 	fast                    bool
@@ -142,6 +145,11 @@ func parseArgs(args []string) (*options, error) {
 			o.model, err = val()
 		case "-t", "--thinking":
 			o.thinking, err = val()
+		case "--agent":
+			o.agent, err = val()
+			if o.agentSet = true; noAgent(o.agent) {
+				o.agent = ""
+			}
 		case "-r", "--resume":
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.Contains(a, "=") {
 				o.resume, err = val()
@@ -360,6 +368,12 @@ func run() error {
 		app.status.agents = app.runningAgents
 		app.status.plan = app.plan.Load
 		app.status.goal = app.goalLabel
+		app.status.role = func() string {
+			if r := app.roleLabel.Load(); r != nil {
+				return *r
+			}
+			return ""
+		}
 		app.status.shells = func() int {
 			if e := app.footerEnv.Load(); e != nil {
 				return e.RunningShells()
@@ -403,6 +417,17 @@ func run() error {
 	}
 	if err := app.init(spec, thinking); err != nil {
 		return err
+	}
+	// The agent it runs as: its model and effort where -m and -t chose none.
+	app.pinModel, app.pinThinking = o.model != "", o.thinking != ""
+	home := cfg.Agent
+	if o.agentSet {
+		home, app.agentOnce = o.agent, &o.agent // also for a session -r or -c opens
+	}
+	if n, err := app.startAgent(home, o.agentSet); err != nil {
+		return err
+	} else if n != "" {
+		notes = append(notes, n)
 	}
 	var lspNote string
 	app.lsp, lspNote = newLSP(cfg, app.cwd, func(server, reason string) {
@@ -492,8 +517,13 @@ func run() error {
 		}
 	}
 
+	app.agentOnce = nil // a session resumed later is what its file says
 	app.refreshStatus()
 	prompt := strings.TrimSpace(strings.Join(o.prompt, " "))
+	// A new session's agent may start it (initialPrompt), before what was typed.
+	if r := app.ag.Role; r != nil && r.InitialPrompt != "" && len(app.ag.Messages) == 0 {
+		prompt = strings.TrimSpace(r.InitialPrompt + "\n\n" + prompt)
+	}
 	if o.print {
 		if prompt == "" {
 			return errors.New("print mode needs a prompt")
@@ -573,32 +603,40 @@ func uuid4() string {
 }
 
 type app struct {
-	cfg         *config.Config
-	store       *auth.Store
-	cwd         string
-	subModels   subModelCache  // subagent_models a task can ask for
-	firstID     string         // --session-id: the id the first new session takes
-	restart     *restartError  // set by /resume to continue in another project, and by /restart
-	stale       *staleWatch    // a new binary or config.json since start (restart.go)
-	worktree    *worktree.Tree // -w: the worktree this session works in
-	undo        *undo.Store    // file snapshots before each prompt (interactive only)
-	snapMu      sync.Mutex
-	snapping    chan struct{} // closed when the latest snapshot is recorded (undo.go)
-	goalMu      sync.Mutex
-	goal        goalRun // the session's /goal (goal.go)
-	ui          *termUI
-	ag          *agent.Agent
-	env         *tools.Env
-	lsp         *lsp.Manager // language servers checking edits; nil when off
-	skills      []agent.Skill
-	agentDefs   []agent.AgentDef // agents/*.md
-	skillRecent *skillRecency    // nil outside the TUI
-	commands    map[string]agent.Command
-	noSession   bool
-	interactive bool
-	out         io.Writer // where command output goes (TUI content or stdout)
-	tui         *lineedit.TUI
-	status      *statusBar
+	cfg       *config.Config
+	store     *auth.Store
+	cwd       string
+	subModels subModelCache // subagent_models a task can ask for
+	firstID   string        // --session-id: the id the first new session takes
+	// The agent the session runs as (role.go): homeAgent is what a new
+	// session runs as (--agent, the config's, or the last /agent);
+	// agentOnce is --agent until the session this start opens has it;
+	// pinModel and pinThinking: -m and -t chose, so an agent's don't.
+	homeAgent             string
+	agentOnce             *string
+	pinModel, pinThinking bool
+	roleLabel             atomic.Pointer[string] // its name, for the footer
+	restart               *restartError          // set by /resume to continue in another project, and by /restart
+	stale                 *staleWatch            // a new binary or config.json since start (restart.go)
+	worktree              *worktree.Tree         // -w: the worktree this session works in
+	undo                  *undo.Store            // file snapshots before each prompt (interactive only)
+	snapMu                sync.Mutex
+	snapping              chan struct{} // closed when the latest snapshot is recorded (undo.go)
+	goalMu                sync.Mutex
+	goal                  goalRun // the session's /goal (goal.go)
+	ui                    *termUI
+	ag                    *agent.Agent
+	env                   *tools.Env
+	lsp                   *lsp.Manager // language servers checking edits; nil when off
+	skills                []agent.Skill
+	agentDefs             []agent.AgentDef // agents/*.md
+	skillRecent           *skillRecency    // nil outside the TUI
+	commands              map[string]agent.Command
+	noSession             bool
+	interactive           bool
+	out                   io.Writer // where command output goes (TUI content or stdout)
+	tui                   *lineedit.TUI
+	status                *statusBar
 
 	// running job (TUI mode); cancel is nil when idle
 	cancel    context.CancelFunc
@@ -727,9 +765,9 @@ func (a *app) init(spec, thinking string) error {
 func (a *app) setupTools(files []agent.ContextFile) {
 	search := web.NewSearchTool(a.nativeSearch)
 	task := &agent.TaskTool{Parent: a.ag, System: agent.SystemPrompt(a.cwd, files, a.skills, agent.SubagentMode), Env: a.env, Concurrency: a.cfg.Subagents,
-		MaxTurns: a.cfg.SubagentMaxTurns(), Watchdog: a.cfg.SubagentWatchdog(), Small: a.small, Models: a.subagentModels, Agents: a.agents, ResolveModel: a.resolveModel, AnyModel: a.anyModel, DefaultModel: a.cfg.SubagentModel, Isolate: isolator(a.cfg.Dir, a.cwd, a.cfg.SubagentMerge), WebSearch: search}
+		MaxTurns: a.cfg.SubagentMaxTurns(), MaxTime: a.cfg.SubagentMaxTime(), Watchdog: a.cfg.SubagentWatchdog(), Small: a.small, Models: a.subagentModels, Agents: a.agents, ResolveModel: a.resolveModel, AnyModel: a.anyModel, DefaultModel: a.cfg.SubagentModel, Isolate: isolator(a.cfg.Dir, a.cwd, a.cfg.SubagentMerge), WebSearch: search}
 	a.setupBackground(task)
-	a.ag.Tools = append(tools.Builtins(a.env), task, &agent.TaskStatusTool{BG: a.bg},
+	a.ag.Tools = append(tools.Builtins(a.env), task, &agent.TaskStatusTool{BG: a.bg, Parent: a.ag},
 		&agent.TodoTool{Parent: a.ag},
 		&agent.CheckpointTool{Parent: a.ag},
 		&agent.RewindTool{Parent: a.ag},
@@ -770,6 +808,7 @@ func (a *app) newSession() error {
 	if err != nil {
 		return err
 	}
+	a.roleForNew(s)
 	a.setSession(s)
 	return nil
 }
@@ -785,9 +824,10 @@ func (a *app) resume(ref string) error {
 	}
 	a.resetBackground()
 	a.closeSession()
+	as := a.roleForResumed(s)
 	a.setSession(s)
 	a.ag.SetHistory(msgs)
-	a.ui.Dim("resumed %s (%d messages)", s.ID, len(msgs))
+	a.ui.Dim("resumed %s (%d messages)%s", s.ID, len(msgs), as)
 	return nil
 }
 

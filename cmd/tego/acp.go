@@ -364,6 +364,8 @@ func (s *acpServer) open(cwd string, servers []acp.MCPServer, id string) (*acpSe
 	ap.takesMessages = s.cfg.SessionMessages
 	ap.setupTools(files)
 	ap.bg.OnDone = sess.backgroundDone
+	ap.bg.Wakes = false             // a report waits for the next prompt: a turn that needs it waits for it
+	ap.pinModel = s.provider != nil // a test's provider stays
 	log := stats.OpenLog(cfg.Dir)
 	ag.ToolStat = func(name string, isErr, subagent bool) {
 		class := llm.ClassMain
@@ -398,6 +400,32 @@ func (s *acpServer) open(cwd string, servers []acp.MCPServer, id string) (*acpSe
 		ag.SetHistory(msgs)
 	}
 	sess.id, sess.title = ag.Session.ID, ag.Session.Title
+	// The agent it runs as (role.go): the config's for a new session, the
+	// one its file records for a loaded one. /agent changes it.
+	role, roleNote := cfg.Agent, ""
+	if id != "" {
+		role = ag.Session.Agent()
+	}
+	if role != "" {
+		if note, err := ap.applyAgent(role, false); err != nil {
+			roleNote = fmt.Sprintf("agent %q isn't defined here: this session runs without it", role)
+		} else {
+			ap.homeAgent = role
+			_ = ag.Session.SetAgent(role)
+			if note != "" {
+				roleNote = "agent " + role + ": " + note
+			}
+		}
+	}
+	if roleNote != "" {
+		go func() {
+			select {
+			case <-sess.announced:
+				sess.OnInfo(roleNote)
+			case <-sess.life.Done():
+			}
+		}()
+	}
 
 	cfgs, err := mcp.LoadConfig(cfg.Dir, cwd)
 	if err != nil {

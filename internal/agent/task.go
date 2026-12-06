@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,9 @@ type TaskTool struct {
 	// MaxTurns is the requests a subagent may make (an agent definition's
 	// maxTurns overrides it); 0: no limit. The last one writes its report.
 	MaxTurns int
+	// MaxTime is how long a subagent may take when its task and its agent
+	// set no limit (timelimit.go); 0: no limit.
+	MaxTime time.Duration
 	// Watchdog is how many requests a subagent makes between checks that
 	// it is getting somewhere (watchdog.go), on the small model if there is
 	// one; 0: no checks.
@@ -109,8 +113,38 @@ func (t *TaskTool) Def() llm.Tool {
 			"Prompts must be complete and self-contained: goal, relevant files, constraints, expected output. Never give two subagents overlapping files to edit. " +
 			"A subagent that ended (stopped at a limit, interrupted, or done) can be resumed with its context: resume it rather than start over.",
 		Schema: json.RawMessage(`{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","description":"short CamelCase label"},"prompt":{"type":"string"}` + resumeProperty +
-			t.agentProperty() + t.modelProperty() + t.isolationProperty() + `},"required":["name","prompt"]}}` + t.backgroundProperty() + `},"required":["tasks"]}`),
+			t.agentProperty() + t.modelProperty() + t.isolationProperty() + t.minutesProperty() + `},"required":[` + t.required() + `]}}` + t.backgroundProperty() + `},"required":["tasks"]}`),
 	}
+}
+
+// required lists a task's required properties: its agent too, when the
+// session's own agent lets its tasks run as defined agents only.
+func (t *TaskTool) required() string {
+	if _, limited, general := t.role().spawns(); limited && !general && len(t.agents()) > 0 {
+		return `"name","prompt","agent"`
+	}
+	return `"name","prompt"`
+}
+
+// minutesProperty is the tasks' "minutes" property (timelimit.go).
+func (t *TaskTool) minutesProperty() string {
+	desc := "A limit on how long the subagent may take, in minutes, for a task that has to fit a schedule: near it the subagent is told to wrap up, " +
+		"and at it the calls still running are stopped and it writes its report (resume it to go on)."
+	if t.MaxTime > 0 {
+		desc += " Default: " + fmtLimit(t.MaxTime) + "."
+	} else {
+		desc += " Omit for no limit."
+	}
+	j, _ := json.Marshal(desc)
+	return `,"minutes":{"type":"number","description":` + string(j) + `}`
+}
+
+// role is the agent the session runs as, nil if none.
+func (t *TaskTool) role() *AgentDef {
+	if t.Parent == nil {
+		return nil
+	}
+	return t.Parent.Role
 }
 
 // toolsDesc names a subagent's builtin tools, for the task tool's description.
@@ -162,11 +196,25 @@ func (t *TaskTool) isolationProperty() string {
 		`The report says the branch to merge; a worktree with no changes is removed."}`
 }
 
+// agents are the defined agents a task can run as: all of them, or those
+// the session's own agent names (Agent(writer, critic)); never that agent
+// itself, which as a subagent could not start the tasks it is about.
 func (t *TaskTool) agents() []AgentDef {
 	if t.Agents == nil {
 		return nil
 	}
-	return t.Agents()
+	all, role := t.Agents(), t.role()
+	if role == nil {
+		return all
+	}
+	names, limited, _ := role.spawns()
+	out := make([]AgentDef, 0, len(all))
+	for _, d := range all {
+		if d.Name != role.Name && (!limited || slices.Contains(names, d.Name)) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // agentDescMax caps an agent's description in the schema: Claude Code's
@@ -181,7 +229,11 @@ func (t *TaskTool) agentProperty() string {
 	}
 	enum := make([]string, len(defs))
 	var desc strings.Builder
-	desc.WriteString("Run the task as one of these defined agents, with its own instructions, tools and model, when the task fits its description. Omit for a general subagent.")
+	if _, limited, general := t.role().spawns(); limited && !general {
+		desc.WriteString("The defined agent the task runs as, with its own instructions, tools and model: the one whose description fits the task. Tasks of this session run as these only.")
+	} else {
+		desc.WriteString("Run the task as one of these defined agents, with its own instructions, tools and model, when the task fits its description. Omit for a general subagent.")
+	}
 	for i, d := range defs {
 		enum[i] = d.Name
 		s := d.Description
@@ -348,6 +400,13 @@ type taskSpec struct {
 	// Isolation "worktree": in a worktree of its own.
 	Isolation string `json:"isolation"`
 	Resume    string `json:"resume"` // an ended subagent to go on with
+	// Minutes limits how long it may take; 0: its agent's limit, or the
+	// task tool's.
+	Minutes float64 `json:"minutes"`
+	// Background is not in the schema, where background is the call's: a
+	// model that puts it in a task instead (Haiku did, four calls of four)
+	// means that task, and it used to run in the foreground unnoticed.
+	Background bool `json:"background"`
 
 	resumed *endedSub        // the one Resume names, taken out of the kept ones
 	spec    string           // the model it was asked to run on ("" = the session's)
@@ -369,7 +428,13 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 	if len(in.Tasks) == 0 {
 		return "", errors.New("tasks is empty")
 	}
-	if in.Background && t.Background == nil {
+	background := 0 // tasks to run in the background: all with the call's flag, else those with their own
+	for i := range in.Tasks {
+		if in.Tasks[i].Background = in.Tasks[i].Background || in.Background; in.Tasks[i].Background {
+			background++
+		}
+	}
+	if background > 0 && t.Background == nil {
 		return "", errors.New("background tasks are not available here; omit background")
 	}
 	p := t.Parent
@@ -396,7 +461,25 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 		if e.sub.followSession(p) || e.sub.sessionModel && was != e.sub.Model {
 			p.UI.OnInfo(fmt.Sprintf("  [%s] resumed on %s, the session's model now (it ran on %s)", e.name, p.Model, was))
 		}
-		in.Tasks[i] = taskSpec{Name: e.name, Prompt: task.Prompt, Resume: task.Resume, resumed: e, spec: e.model}
+		in.Tasks[i] = taskSpec{Name: e.name, Prompt: task.Prompt, Resume: task.Resume, Minutes: task.Minutes, Background: task.Background, resumed: e, spec: e.model}
+	}
+	giveBack := func() { // the subagents taken to resume, when the call can't run
+		for _, task := range in.Tasks {
+			if task.resumed != nil {
+				p.keepEnded(task.resumed)
+			}
+		}
+	}
+	if role := t.role(); role != nil {
+		if names, limited, general := role.spawns(); limited && !general {
+			for i, task := range in.Tasks {
+				if task.Agent == "" && task.resumed == nil {
+					giveBack()
+					return "", fmt.Errorf("task %s: this session runs as %s, whose tasks run as defined agents only: set agent to one of %s",
+						cmp.Or(task.Name, fmt.Sprint(i+1)), role.Name, strings.Join(names, ", "))
+				}
+			}
+		}
 	}
 	defs := make([]*AgentDef, len(in.Tasks))
 	anyAgent := false
@@ -415,6 +498,7 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 				continue
 			}
 			if defs[i] = byName[task.Agent]; defs[i] == nil {
+				giveBack()
 				if len(names) == 0 {
 					return "", fmt.Errorf("no agent %q: no agents are defined; omit agent", task.Agent)
 				}
@@ -424,8 +508,8 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 	}
 	limit := t.concurrency()
 	live := liveUI(p.UI)
-	if len(in.Tasks) > limit && !live && !in.Background {
-		p.UI.OnInfo(fmt.Sprintf("  %d subagents, %d at a time; the rest wait in queue", len(in.Tasks), limit))
+	if n := len(in.Tasks) - background; n > limit && !live {
+		p.UI.OnInfo(fmt.Sprintf("  %d subagents, %d at a time; the rest wait in queue", n, limit))
 	}
 	asked := make([]string, len(in.Tasks))
 	for i, task := range in.Tasks {
@@ -448,11 +532,7 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 	// mistake to fix, not a reason to run the task on another model.
 	for i, task := range in.Tasks {
 		if err := models[i].unknown; err != nil && task.resumed == nil && task.Model != "" {
-			for _, done := range in.Tasks {
-				if done.resumed != nil {
-					p.keepEnded(done.resumed)
-				}
-			}
+			giveBack()
 			return "", fmt.Errorf("task %s: model %s: %v. Name another model, or omit model", cmp.Or(task.Name, fmt.Sprint(i+1)), task.Model, err)
 		}
 	}
@@ -482,13 +562,33 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 			p.UI.OnInfo(fmt.Sprintf("  [%s] %s; it runs on %s", name, m.note, p.Model))
 		}
 	}
-	if in.Background {
+	if background == len(in.Tasks) {
 		return t.Background.start(t, in.Tasks, defs, models, states), nil
+	}
+	started := ""
+	if background > 0 { // some of them: those start, and the call waits for the rest
+		var bg, fg struct {
+			tasks  []taskSpec
+			defs   []*AgentDef
+			models []taskModel
+			states []*SubagentStatus
+		}
+		for i, task := range in.Tasks {
+			side := &fg
+			if task.Background {
+				side = &bg
+			}
+			side.tasks, side.defs = append(side.tasks, task), append(side.defs, defs[i])
+			side.models, side.states = append(side.models, models[i]), append(side.states, states[i])
+		}
+		started = t.Background.start(t, bg.tasks, bg.defs, bg.models, bg.states) + "\n\n"
+		in.Tasks, defs, models, states = fg.tasks, fg.defs, fg.models, fg.states
 	}
 	p.subMu.Lock()
 	p.subs = states
 	p.subMu.Unlock()
-	return t.runCall(ctx, in.Tasks, defs, models, states, limit, live)
+	out, err := t.runCall(ctx, in.Tasks, defs, models, states, limit, live)
+	return started + out, err
 }
 
 // shellOwners numbers the subagents' shell owners.
@@ -524,6 +624,9 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 		// It answers to this turn: a call the user declined in the one it
 		// last ran in stopped that turn, not this one.
 		sub.declined = task.declined
+		if task.Minutes > 0 { // a new limit for this run; else the one it had
+			sub.MaxTime = minutes(task.Minutes)
+		}
 	} else {
 		sub, finish, status = t.newSub(task, def, model, failed)
 		if sub == nil {
@@ -553,7 +656,9 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 	}
 	inbox.attach(sub)
 	defer inbox.detach()
-	p.setSub(st, func(s *SubagentStatus) { s.State, s.Started, s.inbox = SubRunning, time.Now(), inbox })
+	p.setSub(st, func(s *SubagentStatus) {
+		s.State, s.Started, s.inbox, s.Limit = SubRunning, time.Now(), inbox, sub.MaxTime
+	})
 	if !quiet {
 		verb := "started"
 		if task.resumed != nil {
@@ -642,7 +747,7 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 	sub = &Agent{
 		Provider: p.Provider, ProviderName: p.ProviderName, Model: p.Model, Thinking: p.Thinking, Fast: p.Fast,
 		System: t.System, Tools: t.subTools(env), Dynamic: p.Dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
-		ContextWindow: p.ContextWindow, AutoCompact: true, MaxTurns: t.MaxTurns, Subagent: true, ToolStat: p.ToolStat,
+		ContextWindow: p.ContextWindow, AutoCompact: true, MaxTurns: t.MaxTurns, MaxTime: t.MaxTime, Subagent: true, ToolStat: p.ToolStat,
 		CacheWritePremium: p.CacheWritePremium, Env: p.Env, Plan: p.Plan, MaxOutputTokens: p.MaxOutputTokens,
 		Perms: p.Perms, Approve: p.Approve, Name: name, declined: task.declined, Hooks: p.Hooks,
 	}
@@ -679,8 +784,13 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 	if def != nil {
 		def.apply(sub)
 	}
+	if task.Minutes > 0 { // the task's own limit, over its agent's and the default
+		sub.MaxTime = minutes(task.Minutes)
+	}
 	return sub, finish, ""
 }
+
+func minutes(m float64) time.Duration { return time.Duration(m * float64(time.Minute)) }
 
 // Subagent states.
 const (
@@ -700,10 +810,11 @@ type SubagentStatus struct {
 	State          string // SubQueued, SubRunning, SubDone, SubFailed
 	Err            string
 	Started, Ended time.Time
-	Tools          int    // tool calls made
-	Requests       int    // model requests made
-	Last           string // summary of the latest tool call
-	CtxTokens      int    // context of its latest request
+	Limit          time.Duration // how long it may take; 0: no limit
+	Tools          int           // tool calls made
+	Requests       int           // model requests made
+	Last           string        // summary of the latest tool call
+	CtxTokens      int           // context of its latest request
 	Window         int
 	Usage          llm.Usage
 	Log            []string // tool-call summaries and notices, oldest first (capped)

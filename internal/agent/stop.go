@@ -115,6 +115,13 @@ func (a *Agent) needsTodoNudge() bool {
 	if a.stop.todoReminded || rev == a.stop.todoRev || a.planning() { // a plan's list is meant to stay open
 		return false
 	}
+	// Background tasks still run, and their reports start the next turn:
+	// the list is open because the turn waits for them. Reminded here, the
+	// model goes on by waiting for them in a task_status call, which costs
+	// a request each time it returns.
+	if a.Waits != nil && a.Waits() {
+		return false
+	}
 	var open []string
 	for _, td := range list {
 		if td.Status != "completed" {
