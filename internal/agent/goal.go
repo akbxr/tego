@@ -37,7 +37,7 @@ const goalSystem = "You check whether a goal holds, for a coding agent's user. Y
 func (a *Agent) CheckGoal(ctx context.Context, m SmallModel, cond string, turns int) (GoalVerdict, error) {
 	prompt := fmt.Sprintf("<goal>\n%s\n</goal>\n\n<record turns_checked_before=\"%d\">\n%s\n</record>",
 		clip(cond, 4000), turns, goalDigest(a.Messages))
-	req := &llm.Request{Model: m.Model, System: goalSystem, MaxTokens: 300, Class: llm.ClassAuxiliary,
+	req := &llm.Request{Model: m.Model, System: goalSystem, MaxTokens: sideMaxTokens, Class: llm.ClassAuxiliary,
 		Messages: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: prompt}}}}}
 	msg, err := m.Provider.Stream(ctx, req, func(llm.Event) {})
 	if err != nil {
@@ -47,6 +47,9 @@ func (a *Agent) CheckGoal(ctx context.Context, m SmallModel, cond string, turns 
 		return GoalVerdict{}, errors.New("no answer")
 	}
 	a.addUsage(msg.Usage)
+	if msg.StopReason == "max_tokens" && strings.TrimSpace(textOf(msg)) == "" {
+		return GoalVerdict{}, errors.New("the check hit its output limit before answering")
+	}
 	return parseGoalVerdict(textOf(msg))
 }
 

@@ -65,7 +65,7 @@ func TestCheckGoal(t *testing.T) {
 			t.Errorf("record lacks %q:\n%s", want, sent)
 		}
 	}
-	if strings.Contains(sent, "todo") || req.Class != llm.ClassAuxiliary || req.Model != "small" || req.Thinking != "" {
+	if strings.Contains(sent, "todo") || req.Class != llm.ClassAuxiliary || req.Model != "small" || req.Thinking != "" || req.MaxTokens != sideMaxTokens {
 		t.Errorf("request %+v:\n%s", req, sent)
 	}
 	if u := a.Usage(); u.Input != 900 {

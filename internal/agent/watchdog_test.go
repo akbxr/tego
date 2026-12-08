@@ -17,6 +17,8 @@ type judge struct {
 	mu      sync.Mutex
 	answer  string
 	prompts []string
+	caps    []int // max_tokens of each check
+	cut     bool  // it thinks to the output limit and never answers
 }
 
 func (j *judge) Name() string { return "judge" }
@@ -27,7 +29,11 @@ func (j *judge) Stream(_ context.Context, req *llm.Request, _ func(llm.Event)) (
 	if req.System != watchdogSystem || req.Class != llm.ClassAuxiliary || len(req.Tools) != 0 {
 		panic("not a watchdog request")
 	}
-	j.prompts = append(j.prompts, req.Messages[0].Blocks[0].Text)
+	j.prompts, j.caps = append(j.prompts, req.Messages[0].Blocks[0].Text), append(j.caps, req.MaxTokens)
+	if j.cut {
+		return &llm.Message{Role: llm.RoleAssistant, StopReason: "max_tokens", Blocks: []llm.Block{{Type: llm.BlockThinking, Signature: "s"}},
+			Usage: &llm.Usage{Input: 1000, Output: req.MaxTokens}}, nil
+	}
 	return &llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{{Type: llm.BlockText, Text: j.answer}},
 		Usage: &llm.Usage{Input: 1000, Output: 10}}, nil
 }
@@ -91,6 +97,46 @@ func TestWatchdogLetsProgressGoOn(t *testing.T) {
 	}
 	if j.count() == 0 {
 		t.Fatal("never checked")
+	}
+}
+
+// A check that brings no verdict counts as progress, as it did, but says
+// so: at a cap of 100 tokens a model that thinks first often never got to
+// its answer, and the watchdog then watched nothing without anyone knowing.
+func TestWatchdogSaysWhenACheckBringsNoVerdict(t *testing.T) {
+	j := &judge{cut: true}
+	w := &Watchdog{Every: 3, Provider: j, Model: "small", Task: "fix the build"}
+	v := w.check(context.Background(), "→ glob *.x1\n  ✓ none", 3)
+	if v.stuck || v.lost != "the check hit its output limit before answering" || v.usage == nil {
+		t.Fatalf("verdict %+v", v)
+	}
+	// Room for the thinking that comes before the one line.
+	if len(j.caps) != 1 || j.caps[0] != sideMaxTokens || sideMaxTokens < 2000 {
+		t.Fatalf("output caps %v", j.caps)
+	}
+	j.cut, j.answer = false, ""
+	if v := w.check(context.Background(), "x", 3); v.lost != "the check's answer was empty" {
+		t.Fatalf("an empty answer: %+v", v)
+	}
+	j.answer = "STUCK: same glob again"
+	if v := w.check(context.Background(), "x", 3); !v.stuck || v.lost != "" {
+		t.Fatalf("a verdict: %+v", v)
+	}
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	if v := w.check(stopped, "x", 3); v.lost != "" || v.stuck {
+		t.Fatalf("a check nobody waits for: %+v", v)
+	}
+
+	// The subagent's log has the line; it goes on.
+	ui := &infoUI{}
+	a := &Agent{UI: ui, Watchdog: &Watchdog{Every: 3, ch: make(chan verdict, 1)}}
+	a.Watchdog.ch <- verdict{lost: "the check hit its output limit before answering"}
+	if stop, _ := a.watchdogTurn(context.Background(), 2); stop {
+		t.Fatal("stopped on a check with no verdict")
+	}
+	if len(ui.infos) != 1 || ui.infos[0] != "watchdog: no verdict (the check hit its output limit before answering); counted as progress" {
+		t.Fatalf("infos %q", ui.infos)
 	}
 }
 

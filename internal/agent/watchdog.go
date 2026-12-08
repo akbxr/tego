@@ -29,6 +29,7 @@ type verdict struct {
 	stuck  bool
 	reason string
 	usage  *llm.Usage
+	lost   string // why there is no verdict ("" when there is one)
 }
 
 const watchdogSystem = "You check on a coding subagent for the agent that started it. You get its task and what it did in its latest requests: " +
@@ -55,6 +56,11 @@ func (a *Agent) watchdogTurn(ctx context.Context, turn int) (stop bool, why stri
 		case v := <-w.ch:
 			w.ch = nil
 			a.addUsage(v.usage)
+			if v.lost != "" {
+				// Counted as progress, as before, but said: a watchdog that gets
+				// no verdicts watches nothing, and nobody could tell.
+				a.UI.OnInfo("watchdog: no verdict (" + v.lost + "); counted as progress")
+			}
 			if !v.stuck {
 				w.strikes = 0
 				break
@@ -80,17 +86,30 @@ func (a *Agent) watchdogTurn(ctx context.Context, turn int) (stop bool, why stri
 	return false, ""
 }
 
-// check asks the model for a verdict; a failed check counts as progress.
+// check asks the model for a verdict; a failed check counts as progress,
+// and says what it lacked (verdict.lost).
 func (w *Watchdog) check(ctx context.Context, digest string, turns int) verdict {
 	prompt := fmt.Sprintf("<task>\n%s\n</task>\n\n<latest_requests made=\"%d in total\">\n%s\n</latest_requests>",
 		clip(w.Task, 4000), turns, digest)
-	req := &llm.Request{Model: w.Model, System: watchdogSystem, MaxTokens: 100, Class: llm.ClassAuxiliary,
+	req := &llm.Request{Model: w.Model, System: watchdogSystem, MaxTokens: sideMaxTokens, Class: llm.ClassAuxiliary,
 		Messages: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: prompt}}}}}
 	msg, err := w.Provider.Stream(ctx, req, func(llm.Event) {})
-	if err != nil || msg == nil {
+	switch {
+	case ctx.Err() != nil: // the subagent ended meanwhile: nobody reads this
 		return verdict{}
+	case err != nil:
+		return verdict{lost: "the check failed: " + firstSentence(err.Error(), 120)}
+	case msg == nil:
+		return verdict{lost: "the check got no answer"}
 	}
-	return parseVerdict(textOf(msg), msg.Usage)
+	v := parseVerdict(textOf(msg), msg.Usage)
+	if strings.TrimSpace(textOf(msg)) == "" {
+		v.lost = "the check's answer was empty"
+		if msg.StopReason == "max_tokens" {
+			v.lost = "the check hit its output limit before answering"
+		}
+	}
+	return v
 }
 
 func parseVerdict(answer string, usage *llm.Usage) verdict {

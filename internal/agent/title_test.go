@@ -25,7 +25,7 @@ func TestGenerateTitle(t *testing.T) {
 	if err != nil || got != "Redesign billing dashboard page" {
 		t.Fatalf("title = %q, %v", got, err)
 	}
-	if p.req.Model != "m" || len(p.req.Tools) != 0 || p.req.Thinking != "" || !strings.Contains(p.req.Messages[0].Blocks[0].Text, "/dashboard/billing") {
+	if p.req.Model != "m" || len(p.req.Tools) != 0 || p.req.Thinking != "" || p.req.MaxTokens != sideMaxTokens || !strings.Contains(p.req.Messages[0].Blocks[0].Text, "/dashboard/billing") {
 		t.Fatalf("request = %+v", p.req)
 	}
 	if _, err := GenerateTitle(context.Background(), &titleProvider{reply: "  \n"}, "m", "x"); err == nil {

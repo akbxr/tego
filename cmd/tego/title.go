@@ -30,7 +30,7 @@ func (a *app) maybeTitle(prompt string) {
 		prompt = first // a resumed or forked session: name it after how it began
 	}
 	a.titlingFor = sess
-	p, model := a.ag.Provider, a.ag.Model // with thinking off
+	p, model := a.ag.Provider, a.ag.Model // with no thinking level set
 	if s, ok := a.small(); ok {
 		p, model = s.Provider, s.Model
 	}
