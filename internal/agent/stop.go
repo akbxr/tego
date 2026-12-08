@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,31 @@ type stopState struct {
 	cutResumes     int // times the prompt went on after the output limit (resumeCut)
 	started        time.Time
 	shellsReminded bool
+	emptyAsked     bool // an empty reply was answered with emptyReplyNote
+}
+
+// An empty reply has no text and no tool call: the model ended its turn
+// with nothing, or with thinking alone. Taken as an answer, the turn ends
+// with nothing said: tego -p prints nothing and exits 0, and a subagent's
+// report becomes the last thing it wrote before, a note from the middle of
+// its work. (Ten such replies in 16,306 of one user's sessions, five of
+// them from Opus 5.5.) So it stays out of the history, and the model is
+// asked once to go on or to answer; a second one ends the run with
+// ErrEmptyReply, which a person or the agent above can see.
+
+// emptyReplyNote asks again after an empty reply.
+const emptyReplyNote = "Your last reply was empty: it had no text and no tool call. If work is left, go on with it. " +
+	"If you are done, write your answer now; if your earlier answer stands, say so in one line."
+
+// ErrEmptyReply ends a run whose model twice ended its turn with neither
+// text nor a tool call.
+var ErrEmptyReply = errors.New("the model ended its turn with no text and no tool call, twice; the empty replies are left out of the conversation")
+
+// emptyReply says whether msg, which has no tool calls, says nothing either.
+// A reply the output limit or a full context cut off is not one: those have
+// their own way on (resumeCut, compaction).
+func emptyReply(msg *llm.Message) bool {
+	return msg.StopReason != "max_tokens" && msg.StopReason != llm.StopContextFull && strings.TrimSpace(textOf(msg)) == ""
 }
 
 // docExts are files whose edits need no build or test run.

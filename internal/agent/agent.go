@@ -534,6 +534,20 @@ func (a *Agent) loop(ctx context.Context) error {
 			a.UI.OnTurnEnd(msg)
 			return final
 		}
+		if len(calls) == 0 && emptyReply(msg) {
+			// Left out of the history (stop.go).
+			a.UI.OnTurnEnd(msg)
+			if a.takeSteering() { // the user wrote meanwhile: that is what it answers next
+				continue
+			}
+			if a.stop.emptyAsked {
+				return ErrEmptyReply
+			}
+			a.stop.emptyAsked = true
+			a.UI.OnInfo("empty reply (no text, no tool call): asking the model again")
+			a.remind(emptyReplyNote)
+			continue
+		}
 		a.append(*msg)
 		a.noteAsideReply(msg)
 		a.UI.OnTurnEnd(msg)
