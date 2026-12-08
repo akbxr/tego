@@ -251,6 +251,15 @@ func (bt *bgTask) section() string {
 	if bt.report != "" {
 		s += "\n\n" + bt.report
 	}
+	// How long it ran: the session was not there to see, and plans the next
+	// tasks' time by it.
+	if st := bt.st; !st.Started.IsZero() && !st.Ended.IsZero() {
+		took := fmtLimit(st.Ended.Sub(st.Started))
+		if st.Limit > 0 {
+			took += " of its " + fmtLimit(st.Limit)
+		}
+		s += "\n\n[took " + took + "]"
+	}
 	return s
 }
 

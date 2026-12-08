@@ -142,7 +142,8 @@ func (t *TaskTool) required() string {
 // minutesProperty is the tasks' "minutes" property (timelimit.go).
 func (t *TaskTool) minutesProperty() string {
 	desc := "A limit on how long the subagent may take, in minutes, for a task that has to fit a schedule: near it the subagent is told to wrap up, " +
-		"and at it the calls still running are stopped and it writes its report (resume it to go on)."
+		"and at it the calls still running are stopped and it writes its report (resume it to go on). " +
+		"The subagent sees the limit and the time it has used, and paces its work to fit, often ending before it: set it somewhat above the time the task should take."
 	if t.MaxTime > 0 {
 		desc += " Default: " + fmtLimit(t.MaxTime) + "."
 	} else {

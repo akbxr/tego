@@ -183,6 +183,14 @@ func TestSubagentTimeLimit(t *testing.T) {
 	if prov.requests != 5 {
 		t.Fatalf("%d requests: %q", prov.requests, prov.lastSeen)
 	}
+	// It knows its limit from the first request, and the time used with each
+	// one after.
+	if s := prov.lastSeen[0]; !strings.HasPrefix(s, "<system-reminder>Limits of this run: 10m on the clock. The time used shows before each of your requests, as \"elapsed <used>s / <limit>s\".") {
+		t.Fatalf("start note: %q", s)
+	}
+	if prov.lastSeen[1] != "<system-reminder>elapsed 180s / 600s</system-reminder>" || prov.lastSeen[2] != "<system-reminder>elapsed 360s / 600s</system-reminder>" {
+		t.Fatalf("elapsed lines: %q", prov.lastSeen[1:3])
+	}
 	if s := prov.lastSeen[3]; !strings.Contains(s, "You have 1m left of your time limit of 10m. Start wrapping up") {
 		t.Fatalf("wrap-up note: %q", s)
 	}
@@ -196,9 +204,21 @@ func TestSubagentTimeLimit(t *testing.T) {
 		t.Fatalf("report %q", a.LastText())
 	}
 	// The session's own agent has no limit, whatever MaxTime says.
-	b := &Agent{Provider: &countingProvider{}, UI: nopUI{}, MaxTime: time.Nanosecond}
-	if err := b.Run(context.Background(), "hi"); err != nil {
+	b := &Agent{Provider: &countingProvider{}, UI: nopUI{}, MaxTime: time.Nanosecond, MaxTurns: 9}
+	if err := b.Run(context.Background(), "hi"); err != nil || len(reminders(b.Messages)) != 0 {
+		t.Fatalf("the session's agent: %v, reminders %q", err, reminders(b.Messages))
+	}
+	// A request limit alone is told too, as the backstop it is; none, nothing.
+	c := &Agent{Provider: &countingProvider{}, UI: nopUI{}, Subagent: true, MaxTurns: 150}
+	if err := c.Run(context.Background(), "hi"); err != nil {
 		t.Fatal(err)
+	}
+	if r := reminders(c.Messages); len(r) != 1 || r[0] != "<system-reminder>Limit of this run: 150 requests, a backstop most tasks end far below. Near it you are told to wrap up.</system-reminder>" {
+		t.Fatalf("a request limit alone: %q", r)
+	}
+	c = &Agent{Provider: &countingProvider{}, UI: nopUI{}, Subagent: true}
+	if err := c.Run(context.Background(), "hi"); err != nil || len(reminders(c.Messages)) != 0 {
+		t.Fatalf("no limits: %v, reminders %q", err, reminders(c.Messages))
 	}
 	for d, want := range map[time.Duration]string{20 * time.Minute: "20m", 90 * time.Minute: "1h30m", time.Hour: "1h", 45 * time.Second: "45s", 10 * time.Minute: "10m", 150 * time.Second: "2m30s"} {
 		if got := fmtLimit(d); got != want {
@@ -245,7 +265,7 @@ func TestTimeLimitStopsRunningCalls(t *testing.T) {
 		t.Fatalf("the call's context ended with %v", cause)
 	}
 	r := reminders(a.Messages)
-	if len(r) != 1 || !strings.Contains(r[0], "Calls still running then were stopped. This is your last response") {
+	if len(r) != 2 || !strings.Contains(r[0], "Limits of this run: 150ms on the clock") || !strings.Contains(r[1], "Calls still running then were stopped. This is your last response") {
 		t.Fatalf("reminders %q", r)
 	}
 	if a.LastText() != "render was stopped at frame 3; resume from there" {

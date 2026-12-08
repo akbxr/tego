@@ -129,7 +129,7 @@ func TestBackgroundTasks(t *testing.T) {
 		t.Fatal("t1's report isn't pending")
 	}
 	got := f.bg.Take()
-	if !strings.Contains(got, "## t1 Alpha (done)\nTask: pa\n\nreport for pa") || strings.Contains(got, "t2") {
+	if !strings.Contains(got, "## t1 Alpha (done)\nTask: pa\n\nreport for pa\n\n[took ") || strings.Contains(got, "t2") {
 		t.Fatalf("take: %s", got)
 	}
 	if f.bg.Take() != "" || f.bg.Pending() {

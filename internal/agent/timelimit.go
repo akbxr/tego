@@ -19,6 +19,13 @@ import (
 // ("cap 20 min"). Like the request limit it ends in a report, not a cut:
 // near it the subagent is told to wrap up, and at it the calls still
 // running are stopped and its next response is its last.
+//
+// The subagent sees its limits from its first request (startNote), and
+// the time it has used with every request after (elapsed): a limit it
+// hears of when a tenth is left is one it could not plan around. Claude
+// Opus 5.5 paces its work by such a line, and often ends before the
+// budget, which is why the task tool tells the session's model to set
+// "minutes" somewhat above the time the work should take.
 
 // errTimeUp is the cause a tool call's context ends with at the limit.
 var errTimeUp = errors.New("the subagent's time limit was reached")
@@ -38,6 +45,41 @@ func (a *Agent) startTimeLimit() *timeLimit {
 	}
 	a.timeEnd = l.deadline
 	return l
+}
+
+// startNote tells a subagent the limits of this run, before its first
+// request ("" when it has none).
+func (a *Agent) startNote(l *timeLimit) string {
+	if !a.Subagent {
+		return ""
+	}
+	timed, counted := !l.deadline.IsZero(), a.MaxTurns > 0
+	backstop := fmt.Sprintf("%d requests, a backstop most tasks end far below", a.MaxTurns)
+	switch {
+	case timed:
+		// The budget, not the hour it ends at: Anthropic's audit guide warns
+		// that on long work a visible end time can make a model stop early.
+		note := fmt.Sprintf("Limits of this run: %s on the clock", fmtLimit(l.max))
+		if counted {
+			note += ", and " + backstop
+		}
+		return note + ". The time used shows before each of your requests, as \"elapsed <used>s / <limit>s\". " +
+			"Plan the work to fit, with your report inside it. Near a limit you are told to wrap up, and calls still running at the time limit are stopped."
+	case counted:
+		return "Limit of this run: " + backstop + ". Near it you are told to wrap up."
+	}
+	return ""
+}
+
+// elapsed is the time used of the limit, for a request after the first (""
+// without a limit): the line Anthropic's guidance for Claude Opus 5.5
+// gives a harness to add to each message it sends the model.
+func (l *timeLimit) elapsed(now time.Time) string {
+	if l.deadline.IsZero() {
+		return ""
+	}
+	used := max(l.max-l.deadline.Sub(now), 0)
+	return fmt.Sprintf("elapsed %ds / %ds", int(used.Seconds()), int(l.max.Seconds()))
 }
 
 // wrapUpTime is how long before its limit a subagent is told to wrap up: a

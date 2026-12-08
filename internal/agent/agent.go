@@ -406,6 +406,11 @@ func (a *Agent) loop(ctx context.Context) error {
 		// mid-work with whatever it said last: at its turn limit, or when
 		// the watchdog found it stuck twice in a row.
 		var final error
+		if turn == 1 {
+			if note := a.startNote(limit); note != "" {
+				a.remind(note)
+			}
+		}
 		if a.Subagent && turn == wrapUpTurn(a.MaxTurns) {
 			a.remind(fmt.Sprintf(wrapUpNote, turn-1, a.MaxTurns))
 		}
@@ -419,6 +424,8 @@ func (a *Agent) loop(ctx context.Context) error {
 			final = fmt.Errorf("stopped by the watchdog, no progress: %s; its report says what is left", why)
 			a.remind("A second check found no real progress: " + why + ". " + lastResponseNote)
 		} else if note := limit.wrapUp(a.now()); note != "" {
+			a.remind(note)
+		} else if note := limit.elapsed(a.now()); note != "" && turn > 1 {
 			a.remind(note)
 		}
 		if a.Notices != nil {

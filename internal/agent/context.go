@@ -395,12 +395,16 @@ func findTools(look func(string) (string, error)) string {
 	return s
 }
 
-// envPrefix starts the reminder that reports the date and git branch.
+// envPrefix starts the reminder that reports the date, the time and the
+// git branch.
 const envPrefix = "<system-reminder>Environment: "
 
-// EnvNote is the date and git branch of cwd, for Agent.Env.
+// EnvNote is the date, the time and the git branch of cwd, for Agent.Env.
+// With the minute in it the note differs from one prompt to the next, so
+// every prompt carries the clock: a session that leads subagents plans by
+// it, and reads from it how long it was away between two reports.
 func EnvNote(cwd string) string {
-	note := "today is " + time.Now().Format("2006-01-02 (Monday)")
+	note := "today is " + time.Now().Format("2006-01-02 (Monday), 15:04 MST")
 	if b := gitBranch(cwd); b != "" {
 		note += "; git branch: " + b
 	}

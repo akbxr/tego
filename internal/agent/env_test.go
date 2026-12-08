@@ -2,6 +2,7 @@ package agent
 
 import (
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -125,7 +126,8 @@ func TestGitBranchWithoutCommits(t *testing.T) {
 	if b := gitBranch(dir); b != "feature-x" {
 		t.Fatalf("branch %q", b)
 	}
-	if n := EnvNote(dir); !strings.Contains(n, "git branch: feature-x") {
+	// The date, the clock and the branch.
+	if n := EnvNote(dir); !regexp.MustCompile(`^today is \d{4}-\d\d-\d\d \(\w+\), \d\d:\d\d \S+; git branch: feature-x\.$`).MatchString(n) {
 		t.Fatalf("note %q", n)
 	}
 	if gitBranch(t.TempDir()) != "" {
