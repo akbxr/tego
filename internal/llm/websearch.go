@@ -34,6 +34,14 @@ const (
 	webSearchMaxPauses   = 3
 )
 
+// webSearchSystem is the instruction of a search side request, with today's
+// date: the session's own requests carry it, and these had none. Anthropic's
+// guidance for Haiku 5.5, which runs most of them, is to give a model with
+// a search tool the date, so that it looks for and trusts what is recent.
+func webSearchSystem() string {
+	return webSearchInstruction + " Today is " + time.Now().Format("2006-01-02 (Monday)") + "."
+}
+
 // sourceSet collects unique sources in insertion order; a later title fills
 // in a missing one.
 type sourceSet struct {
@@ -160,7 +168,7 @@ func (p *anthropicProvider) webSearchBody(model, query, version string, msgs []a
 		}
 		r.Metadata = &aMetadata{UserID: claudeUserID(p.deviceID, t)}
 	}
-	r.System = append(r.System, aSystemBlock{Type: "text", Text: webSearchInstruction})
+	r.System = append(r.System, aSystemBlock{Type: "text", Text: webSearchSystem()})
 	body, err := encodeJSON(&r)
 	if err != nil {
 		return nil, err

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAnthropicWebSearchBodyOAuth(t *testing.T) {
@@ -26,7 +27,9 @@ func TestAnthropicWebSearchBodyOAuth(t *testing.T) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.System) != 3 || r.System[1].Text != claudeCodeInstruction || r.System[2].Text != webSearchInstruction {
+	// The instruction, and today's date after it.
+	if len(r.System) != 3 || r.System[1].Text != claudeCodeInstruction ||
+		r.System[2].Text != webSearchInstruction+" Today is "+time.Now().Format("2006-01-02 (Monday)")+"." {
 		t.Errorf("system = %+v", r.System)
 	}
 	want := []aServerTool{{Type: "web_search_20250305", Name: "web_search", MaxUses: 5}}

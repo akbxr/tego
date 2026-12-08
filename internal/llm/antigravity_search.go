@@ -64,7 +64,7 @@ func (p *antigravityProvider) WebSearch(ctx context.Context, model, query string
 	if !strings.HasPrefix(model, "gemini") {
 		return nil, fmt.Errorf("%s: web search needs a Gemini model, not %s", p.name, model)
 	}
-	req := &Request{Model: model, System: webSearchInstruction,
+	req := &Request{Model: model, System: webSearchSystem(),
 		Messages: []Message{{Role: RoleUser, Blocks: []Block{{Type: BlockText, Text: query}}}}}
 	t := resolveAntigravityModel(model, ThinkingOff, 0)
 	tr := p.turn(req, t)
