@@ -321,7 +321,8 @@ func (a *app) syncStatus() {
 }
 
 // subagentRecords returns a working child record for each subagent that
-// runs or waits to: those of the running task call and background tasks.
+// runs or waits to: those of the running task call and background tasks,
+// and those of leads among them.
 func (a *app) subagentRecords() map[string]statusRecord {
 	var subs []agent.SubagentStatus
 	if a.cancel != nil {
@@ -329,13 +330,13 @@ func (a *app) subagentRecords() map[string]statusRecord {
 	}
 	subs = append(subs, a.runningBackground()...)
 	kids := map[string]statusRecord{}
-	for _, s := range subs {
+	for _, s := range flattenAgents(subs, "", 0) {
 		if s.State != agent.SubRunning && s.State != agent.SubQueued {
 			continue
 		}
 		seg := s.ID // background tasks: "t1"
 		if seg == "" {
-			seg = statusSegment(s.Name)
+			seg = statusSegment(s.path)
 		}
 		id := "agents/" + seg
 		for n := 2; ; n++ {
@@ -344,7 +345,7 @@ func (a *app) subagentRecords() map[string]statusRecord {
 			}
 			id = fmt.Sprintf("agents/%s-%d", seg, n)
 		}
-		title := s.Name
+		title := s.path
 		if s.Agent != "" && s.Agent != s.Name {
 			title += " (" + s.Agent + ")"
 		}

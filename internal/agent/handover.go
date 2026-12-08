@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -44,6 +45,11 @@ func (t *TaskTool) runCall(ctx context.Context, specs []taskSpec, defs []*AgentD
 	// the call waits for it.
 	base := context.WithoutCancel(ctx)
 	slots := make(chan struct{}, limit)
+	if h := t.place; h != nil { // a lead's: in the pool it runs in, in its place (lead.go)
+		slots = h.pool
+		h.yield()
+		defer h.back(ctx)
+	}
 	var mu sync.Mutex
 	runs := make([]*callTask, len(specs))
 	var wg sync.WaitGroup
@@ -88,6 +94,9 @@ func (t *TaskTool) runCall(ctx context.Context, specs []taskSpec, defs []*AgentD
 	reports := make([]string, len(runs))
 	for i, r := range runs {
 		reports[i] = callSection(specs[i].Name, r.status, r.report)
+	}
+	if timeUp(ctx) { // a lead's own limit, which its subagents' ends should come before
+		return strings.Join(reports, "\n\n"), errors.New("your time limit was reached while these ran: those still at work were stopped")
 	}
 	return strings.Join(reports, "\n\n"), ctx.Err()
 }

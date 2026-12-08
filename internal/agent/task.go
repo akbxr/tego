@@ -21,7 +21,8 @@ import (
 const DefaultSubagentConcurrency = 8
 
 // TaskTool runs independent subagents in parallel, each with a fresh
-// context and the builtin tools (no nested task).
+// context and the builtin tools. One that runs as an agent whose file
+// asks for it gets a task tool of its own (lead.go).
 type TaskTool struct {
 	Parent *Agent
 	System string // subagent system prompt
@@ -70,6 +71,18 @@ type TaskTool struct {
 	// Background runs the tasks of a call with "background": true; nil:
 	// calls can't ask for it.
 	Background *Background
+	// Depth is how many layers of subagents there may be below the session;
+	// <= 0: DefaultSubagentDepth. 1: no subagent has subagents of its own.
+	Depth int
+
+	// A lead's own (lead.go): the agent it runs as, whose tools say which
+	// agents its tasks may run as, and its place among the subagents that
+	// run at once, which its tasks run in while it waits for them.
+	as    *AgentDef
+	place *hold
+	// dynamic is the session's Dynamic tools, which the lead's own are a
+	// part of: its subagents have what their own agents allow of them all.
+	dynamic func() []tools.Tool
 }
 
 // SubagentModel is a named model subagents can run on (config
@@ -112,7 +125,7 @@ func (t *TaskTool) Def() llm.Tool {
 			"Each starts with an empty context and the " + t.toolsDesc() + " (and MCP) tools, and returns its final report. " +
 			"Prompts must be complete and self-contained: goal, relevant files, constraints, expected output. Never give two subagents overlapping files to edit. " +
 			"A subagent that ended (stopped at a limit, interrupted, or done) can be resumed with its context: resume it rather than start over.",
-		Schema: json.RawMessage(`{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","description":"short CamelCase label"},"prompt":{"type":"string"}` + resumeProperty +
+		Schema: json.RawMessage(`{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","description":"short CamelCase label"},"prompt":{"type":"string"}` + t.resumeProperty() +
 			t.agentProperty() + t.modelProperty() + t.isolationProperty() + t.minutesProperty() + `},"required":[` + t.required() + `]}}` + t.backgroundProperty() + `},"required":["tasks"]}`),
 	}
 }
@@ -139,13 +152,20 @@ func (t *TaskTool) minutesProperty() string {
 	return `,"minutes":{"type":"number","description":` + string(j) + `}`
 }
 
-// role is the agent the session runs as, nil if none.
+// role is the agent whose tools say which agents the tasks may run as: the
+// one the session runs as, or a lead's own; nil if none.
 func (t *TaskTool) role() *AgentDef {
+	if t.as != nil {
+		return t.as
+	}
 	if t.Parent == nil {
 		return nil
 	}
 	return t.Parent.Role
 }
+
+// nested says that the tool is a lead's, not the session's.
+func (t *TaskTool) nested() bool { return t.as != nil }
 
 // toolsDesc names a subagent's builtin tools, for the task tool's description.
 func (t *TaskTool) toolsDesc() string {
@@ -197,8 +217,8 @@ func (t *TaskTool) isolationProperty() string {
 }
 
 // agents are the defined agents a task can run as: all of them, or those
-// the session's own agent names (Agent(writer, critic)); never that agent
-// itself, which as a subagent could not start the tasks it is about.
+// the session's own agent, or the lead, names (Agent(writer, critic));
+// never that agent itself: the tasks it is about are its own to give out.
 func (t *TaskTool) agents() []AgentDef {
 	if t.Agents == nil {
 		return nil
@@ -230,7 +250,12 @@ func (t *TaskTool) agentProperty() string {
 	enum := make([]string, len(defs))
 	var desc strings.Builder
 	if _, limited, general := t.role().spawns(); limited && !general {
-		desc.WriteString("The defined agent the task runs as, with its own instructions, tools and model: the one whose description fits the task. Tasks of this session run as these only.")
+		desc.WriteString("The defined agent the task runs as, with its own instructions, tools and model: the one whose description fits the task. ")
+		if t.nested() {
+			desc.WriteString("Your tasks run as these only.")
+		} else {
+			desc.WriteString("Tasks of this session run as these only.")
+		}
 	} else {
 		desc.WriteString("Run the task as one of these defined agents, with its own instructions, tools and model, when the task fits its description. Omit for a general subagent.")
 	}
@@ -268,6 +293,10 @@ func (t *TaskTool) modelProperty() string {
 	}
 	enum := []string{"main"}
 	var desc strings.Builder
+	main, own := "the session's model", "the session's own model"
+	if t.nested() { // "main" is the model of the agent that gives the task
+		main, own = "your model", "your own model"
+	}
 	if t.DefaultModel != "" {
 		enum = []string{"default", "main"}
 		label := t.DefaultModel
@@ -284,9 +313,9 @@ func (t *TaskTool) modelProperty() string {
 			"reading and summarising, running checks and reporting. ")
 	}
 	if t.DefaultModel != "" {
-		desc.WriteString("main: the session's own model, for the tasks that need it most: hard judgment, design, delicate edits.")
+		desc.WriteString("main: " + own + ", for the tasks that need it most: hard judgment, design, delicate edits.")
 	} else {
-		desc.WriteString("main (default): the session's model, for anything that needs judgment, design or careful edits.")
+		desc.WriteString("main (default): " + main + ", for anything that needs judgment, design or careful edits.")
 	}
 	for _, m := range named {
 		enum = append(enum, m.Name)
@@ -388,8 +417,14 @@ func (t *TaskTool) pickNamed(asked []string) []taskModel {
 }
 
 // resumeProperty is the tasks' "resume" property (resume.go).
-const resumeProperty = `,"resume":{"type":"string","description":"Resume a subagent of this session that ended, by its name or task id (t3), ` +
-	`instead of starting a new one: it keeps its context, and prompt says what to do next. Its agent and folder stay its own, and its model too unless it ran on the session's: then it runs on the session's model as it is now. Worktree subagents can't be resumed."}`
+func (t *TaskTool) resumeProperty() string {
+	if t.nested() {
+		return `,"resume":{"type":"string","description":"Resume a subagent you started that ended, by its name, ` +
+			`instead of starting a new one: it keeps its context, and prompt says what to do next. Its agent, folder and model stay its own. Worktree subagents can't be resumed."}`
+	}
+	return `,"resume":{"type":"string","description":"Resume a subagent of this session that ended, by its name or task id (t3), ` +
+		`instead of starting a new one: it keeps its context, and prompt says what to do next. Its agent and folder stay its own, and its model too unless it ran on the session's: then it runs on the session's model as it is now. Worktree subagents can't be resumed."}`
+}
 
 // taskSpec is one task of a task call.
 type taskSpec struct {
@@ -434,8 +469,17 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 			background++
 		}
 	}
+	note := ""
 	if background > 0 && t.Background == nil {
-		return "", errors.New("background tasks are not available here; omit background")
+		if !t.nested() {
+			return "", errors.New("background tasks are not available here; omit background")
+		}
+		// A lead's tasks run in the foreground (lead.go). Refusing the call
+		// would cost it a request to learn what the reports below show.
+		for i := range in.Tasks {
+			in.Tasks[i].Background = false
+		}
+		background, note = 0, "A subagent's tasks run in the foreground: background was ignored, and these are their reports.\n\n"
 	}
 	p := t.Parent
 	for i, task := range in.Tasks {
@@ -475,8 +519,12 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 			for i, task := range in.Tasks {
 				if task.Agent == "" && task.resumed == nil {
 					giveBack()
-					return "", fmt.Errorf("task %s: this session runs as %s, whose tasks run as defined agents only: set agent to one of %s",
-						cmp.Or(task.Name, fmt.Sprint(i+1)), role.Name, strings.Join(names, ", "))
+					who := "this session runs"
+					if t.nested() {
+						who = "you run"
+					}
+					return "", fmt.Errorf("task %s: %s as %s, whose tasks run as defined agents only: set agent to one of %s",
+						cmp.Or(task.Name, fmt.Sprint(i+1)), who, role.Name, strings.Join(names, ", "))
 				}
 			}
 		}
@@ -508,7 +556,7 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 	}
 	limit := t.concurrency()
 	live := liveUI(p.UI)
-	if n := len(in.Tasks) - background; n > limit && !live {
+	if n := len(in.Tasks) - background; n > limit && !live && !t.nested() { // a lead's wait in the pool it runs in
 		p.UI.OnInfo(fmt.Sprintf("  %d subagents, %d at a time; the rest wait in queue", n, limit))
 	}
 	asked := make([]string, len(in.Tasks))
@@ -585,10 +633,14 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 		in.Tasks, defs, models, states = fg.tasks, fg.defs, fg.models, fg.states
 	}
 	p.subMu.Lock()
-	p.subs = states
+	if t.nested() {
+		p.subs = keepSubs(p.subs, states)
+	} else {
+		p.subs = states
+	}
 	p.subMu.Unlock()
 	out, err := t.runCall(ctx, in.Tasks, defs, models, states, limit, live)
-	return started + out, err
+	return note + started + out, err
 }
 
 // shellOwners numbers the subagents' shell owners.
@@ -600,15 +652,14 @@ var shellOwners atomic.Int64
 func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, model taskModel, st *SubagentStatus,
 	slots chan struct{}, quiet bool) (status, report string) {
 	p, name := t.Parent, task.Name
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	case <-ctx.Done():
+	place := &hold{pool: slots}
+	if !place.take(ctx) {
 		p.setSub(st, func(s *SubagentStatus) {
 			s.State, s.Err, s.Ended = SubFailed, "cancelled before it started", time.Now()
 		})
 		return "cancelled before it started", ""
 	}
+	defer place.drop()
 	failed := func(why, status string) (string, string) {
 		p.setSub(st, func(s *SubagentStatus) { s.State, s.Err, s.Ended = SubFailed, why, time.Now() })
 		return status, ""
@@ -640,13 +691,23 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 		}
 		sub.Watchdog = w
 	}
-	ui := &subUI{name: name, parent: p, st: st, sub: sub, live: quiet}
+	var kids func() []SubagentStatus
+	if sub.tasks != nil { // a lead: its subagents run in this pool too, in its place while it waits for them
+		sub.tasks.place = place
+		sub.subMu.Lock()
+		sub.subs = nil // those of an earlier run
+		sub.subMu.Unlock()
+		kids = sub.Subagents
+	}
+	sub.endBy = t.childEnd()
+	allowed, _ := sub.timeAllowed()
+	ui := newSubUI(name, p, st, sub, quiet)
 	sub.UI = ui
 	sub.noteInterrupted() // calls cut off when it was stopped, if resumed
 	inbox := &subInbox{}
-	if ss, ok := p.UI.(SubagentSessions); ok {
+	if ss := subSessions(p.UI); ss != nil {
 		ui.sess, ui.key = ss, fmt.Sprintf("%s-%d", name, subKeys.Add(1))
-		info := SubagentInfo{Name: name, Model: sub.Model, Cwd: sub.dir}
+		info := SubagentInfo{Name: ui.label, Model: sub.Model, Cwd: sub.dir}
 		if def != nil {
 			info.Agent = def.Name
 		}
@@ -657,14 +718,15 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 	inbox.attach(sub)
 	defer inbox.detach()
 	p.setSub(st, func(s *SubagentStatus) {
-		s.State, s.Started, s.inbox, s.Limit = SubRunning, time.Now(), inbox, sub.MaxTime
+		s.State, s.Started, s.inbox, s.Limit = SubRunning, time.Now(), inbox, allowed
+		s.Subs, s.kids = nil, kids
 	})
 	if !quiet {
 		verb := "started"
 		if task.resumed != nil {
 			verb = "resumed"
 		}
-		p.UI.OnInfo(fmt.Sprintf("  ⇢ [%s] %s", name, verb))
+		ui.root.OnInfo(fmt.Sprintf("  ⇢ [%s] %s", ui.label, verb))
 	}
 	// The shells it starts are its own, and stop when it finishes: nothing
 	// could read or stop them after.
@@ -694,14 +756,20 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 			report = "(no report)"
 		}
 	}
+	var own []SubagentStatus
+	if kids != nil {
+		own = kids()          // as they ended, for the UI
+		sub.keepFailedEnded() // the rest were its own to resume while it ran (lead.go)
+	}
 	p.setSub(st, func(s *SubagentStatus) {
 		s.State, s.Ended, s.Usage = SubDone, time.Now(), sub.Usage()
+		s.Subs, s.kids = own, nil
 		if err != nil {
 			s.State, s.Err = SubFailed, err.Error()
 		}
 	})
 	if !quiet {
-		p.UI.OnInfo(fmt.Sprintf("  ⇠ [%s] %s", name, status))
+		ui.root.OnInfo(fmt.Sprintf("  ⇠ [%s] %s", ui.label, status))
 	}
 	if n := model.note; n != "" {
 		status += "; on the session's model: " + n
@@ -723,7 +791,7 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 	p.subMu.Lock()
 	id := st.ID // a background task's, also one a message moved there (handover.go)
 	p.subMu.Unlock()
-	e.sub, e.id, e.agent, e.task = sub, id, agentName, asked
+	e.sub, e.id, e.agent, e.task, e.failed = sub, id, agentName, asked, err != nil
 	sub.Watchdog, sub.Notices = nil, nil
 	if err := e.save(task.sess); err != nil { // before another task can take it
 		p.UI.OnInfo(fmt.Sprintf("  [%s] its context could not be saved in the session file (%v): it can be resumed until tego exits", name, err))
@@ -744,9 +812,14 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 	// parent or another subagent read doesn't count as read by it, and their
 	// changes to one it read show as changes.
 	env := t.Env.Fork()
+	dynamic := p.Dynamic
+	if t.nested() {
+		dynamic = t.dynamic
+	}
 	sub = &Agent{
+		depth:    p.depth + 1,
 		Provider: p.Provider, ProviderName: p.ProviderName, Model: p.Model, Thinking: p.Thinking, Fast: p.Fast,
-		System: t.System, Tools: t.subTools(env), Dynamic: p.Dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
+		System: t.System, Tools: t.subTools(env), Dynamic: dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
 		ContextWindow: p.ContextWindow, AutoCompact: true, MaxTurns: t.MaxTurns, MaxTime: t.MaxTime, Subagent: true, ToolStat: p.ToolStat,
 		CacheWritePremium: p.CacheWritePremium, Env: p.Env, Plan: p.Plan, MaxOutputTokens: p.MaxOutputTokens,
 		Perms: p.Perms, Approve: p.Approve, Name: name, declined: task.declined, Hooks: p.Hooks,
@@ -776,13 +849,15 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 			return nil, nil, status
 		}
 		// Its own tools, on the worktree on disk (not an editor's buffers).
-		sub.Tools = t.subTools(t.Env.At(dir)) // its background shells are the session's to see and clean up
+		env = t.Env.At(dir) // its background shells are the session's to see and clean up
+		sub.Tools = t.subTools(env)
 		sub.dir = dir
 		sub.System += "\n\n# Worktree\n" + note
 		finish = fin
 	}
 	if def != nil {
 		def.apply(sub)
+		t.lead(sub, def, env, dynamic)
 	}
 	if task.Minutes > 0 { // the task's own limit, over its agent's and the default
 		sub.MaxTime = minutes(task.Minutes)
@@ -819,9 +894,29 @@ type SubagentStatus struct {
 	Usage          llm.Usage
 	Log            []string // tool-call summaries and notices, oldest first (capped)
 	Text           string   // text of its latest answer (capped)
+	// Subs are a lead's own subagents (lead.go), those of this run of it: as
+	// they are now in a copy made while it runs, and as they ended once it
+	// has.
+	Subs []SubagentStatus
 
-	inbox *subInbox // messages sent to it while it runs
+	inbox *subInbox               // messages sent to it while it runs
+	kids  func() []SubagentStatus // a running lead's Subs, live
 }
+
+// snapshot copies s for the UI, a running lead's subagents with it. The
+// lock of the agent that started it is held; theirs is taken under it.
+func (s *SubagentStatus) snapshot() SubagentStatus {
+	out := *s
+	out.Log = append([]string(nil), s.Log...)
+	if s.kids != nil {
+		out.Subs, out.kids = s.kids(), nil
+	}
+	return out
+}
+
+// Tell gives text from the user to the subagent the copy is of, a lead's
+// own included; false if it doesn't run now.
+func (s SubagentStatus) Tell(text string) bool { return s.inbox != nil && s.inbox.tell(text) }
 
 // SubagentSessions is a UI that shows each subagent as a session of its
 // own (ACP's subagent sessions), not in the parent's stream. key is unique
@@ -856,8 +951,7 @@ func (a *Agent) Subagents() []SubagentStatus {
 	defer a.subMu.Unlock()
 	out := make([]SubagentStatus, len(a.subs))
 	for i, s := range a.subs {
-		out[i] = *s
-		out[i].Log = append([]string(nil), s.Log...)
+		out[i] = s.snapshot()
 	}
 	return out
 }
@@ -891,16 +985,41 @@ func liveUI(ui UI) bool {
 }
 
 // subUI records a subagent's activity in its status and, unless the
-// parent UI shows subagents live, forwards tool activity as info lines.
+// session's UI shows subagents live, forwards tool activity as info lines.
 type subUI struct {
-	name   string
 	parent *Agent
 	st     *SubagentStatus
 	sub    *Agent
 	live   bool
-	sess   SubagentSessions // nil: the parent's UI shows no subagent sessions
+	sess   SubagentSessions // nil: the session's UI shows no subagent sessions
 	key    string
+	// root is the session's UI, and label the subagent's name there: under
+	// a lead, the lead's first ("Episode › Writer").
+	root  UI
+	label string
 }
+
+func newSubUI(name string, parent *Agent, st *SubagentStatus, sub *Agent, live bool) *subUI {
+	s := &subUI{parent: parent, st: st, sub: sub, live: live, root: parent.UI, label: name}
+	if up, ok := parent.UI.(*subUI); ok {
+		s.root, s.label = up.root, up.label+" › "+name
+	}
+	return s
+}
+
+// subSessions is the UI that shows the subagents started under ui as
+// sessions of their own, nil if it doesn't: ui itself, or the one a lead's
+// subagents show in.
+func subSessions(ui UI) SubagentSessions {
+	if up, ok := ui.(*subUI); ok {
+		return up.sess
+	}
+	ss, _ := ui.(SubagentSessions)
+	return ss
+}
+
+// LiveSubagents: a lead's subagents show where it does.
+func (s *subUI) LiveSubagents() bool { return s.live }
 
 func (s *subUI) log(line string) {
 	s.parent.setSub(s.st, func(st *SubagentStatus) {
@@ -918,20 +1037,20 @@ func (s *subUI) OnCallStart(_, id, name string, input json.RawMessage) {
 	if s.sess != nil {
 		s.sess.SubagentCall(s.key, id)
 	}
-	if cu, ok := s.parent.UI.(CallUI); ok {
-		cu.OnCallStart(s.name, id, name, input)
+	if cu, ok := s.root.(CallUI); ok {
+		cu.OnCallStart(s.label, id, name, input)
 	}
 }
 
 func (s *subUI) OnCallRunning(_, id string) {
-	if cu, ok := s.parent.UI.(CallUI); ok {
-		cu.OnCallRunning(s.name, id)
+	if cu, ok := s.root.(CallUI); ok {
+		cu.OnCallRunning(s.label, id)
 	}
 }
 
 func (s *subUI) OnCallEnd(_, id, name string, input json.RawMessage, output string, isErr bool) {
-	if cu, ok := s.parent.UI.(CallUI); ok {
-		cu.OnCallEnd(s.name, id, name, input, output, isErr)
+	if cu, ok := s.root.(CallUI); ok {
+		cu.OnCallEnd(s.label, id, name, input, output, isErr)
 	}
 }
 
@@ -975,7 +1094,7 @@ func (s *subUI) OnTurnEnd(m *llm.Message) {
 func (s *subUI) OnInfo(msg string) {
 	s.log(msg)
 	if !s.live {
-		s.parent.UI.OnInfo(fmt.Sprintf("  · [%s] %s", s.name, msg))
+		s.root.OnInfo(fmt.Sprintf("  · [%s] %s", s.label, msg))
 	}
 }
 
@@ -984,6 +1103,6 @@ func (s *subUI) OnToolCall(name string, input json.RawMessage) {
 	s.parent.setSub(s.st, func(st *SubagentStatus) { st.Tools++; st.Last = sum })
 	s.log(sum)
 	if !s.live {
-		s.parent.UI.OnInfo(fmt.Sprintf("  · [%s] %s", s.name, sum))
+		s.root.OnInfo(fmt.Sprintf("  · [%s] %s", s.label, sum))
 	}
 }

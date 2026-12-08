@@ -69,6 +69,9 @@ func (a *app) listAgentDefs() {
 		if r := []rune(desc); len(r) > 100 {
 			desc = string(r[:100]) + "…"
 		}
+		if d.Leads() { // as a subagent it has the task tool (its tools name Agent)
+			model += " · leads its own subagents"
+		}
 		fmt.Fprintf(&b, "  %s%-20s%s %s%s · %s%s\n    %s\n", c.bold, d.Name, c.reset, c.dim, model, shortHome(d.Path), c.reset, desc)
 	}
 	a.ui.Finish()

@@ -12,7 +12,8 @@ import (
 
 // A subagent's time limit (Agent.MaxTime) is how long one run of it may
 // take on the clock: a task's "minutes", its agent's maxMinutes, or the
-// config's subagent_max_minutes. The request limit (MaxTurns) doesn't say
+// config's subagent_max_minutes; less under a lead whose own time ends
+// sooner (lead.go). The request limit (MaxTurns) doesn't say
 // when a subagent ends: one request with a render or a build in it can
 // take a second or ten minutes, and an orchestrator's plan is in minutes
 // ("cap 20 min"). Like the request limit it ends in a report, not a cut:
@@ -32,9 +33,10 @@ type timeLimit struct {
 
 func (a *Agent) startTimeLimit() *timeLimit {
 	l := &timeLimit{}
-	if a.Subagent && a.MaxTime > 0 {
-		l.max, l.deadline = a.MaxTime, a.now().Add(a.MaxTime)
+	if d, ok := a.timeAllowed(); a.Subagent && ok {
+		l.max, l.deadline = d, a.now().Add(d)
 	}
+	a.timeEnd = l.deadline
 	return l
 }
 

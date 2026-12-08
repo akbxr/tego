@@ -36,6 +36,7 @@ type Config struct {
 	SubagentTurns   *int                           `json:"subagent_max_turns,omitempty"`   // requests a subagent may make (default 150; 0: no limit); on the last it writes its report
 	SubagentCheck   *int                           `json:"subagent_watchdog,omitempty"`    // requests between checks that a subagent is getting somewhere (default 40; 0: none)
 	SubagentMinutes float64                        `json:"subagent_max_minutes,omitempty"` // how long a subagent may take when its task and its agent set no limit (default 0: no limit); at it, it writes its report
+	SubagentDepth   int                            `json:"subagent_depth,omitempty"`       // layers of subagents below the session (default 2: a subagent whose agent's tools name Agent leads its own; 1: none does)
 	SubagentMerge   bool                           `json:"subagent_merge,omitempty"`       // merge the commits of a worktree subagent that succeeded into the session's branch
 	SubagentModel   string                         `json:"subagent_model,omitempty"`       // the model of a task that names none: an alias (opus), provider/model or a subagent_models name ("": the session's)
 	SessionMessages bool                           `json:"session_messages,omitempty"`     // open sessions take messages from other sessions (session_send), and an idle terminal session starts a turn to answer

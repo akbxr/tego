@@ -333,8 +333,7 @@ func (b *Background) Statuses() []SubagentStatus {
 	out := make([]SubagentStatus, 0, len(b.tasks))
 	for _, bt := range b.tasks {
 		bt.parent.subMu.Lock()
-		s := *bt.st
-		s.Log = append([]string(nil), bt.st.Log...)
+		s := bt.st.snapshot()
 		bt.parent.subMu.Unlock()
 		out = append(out, s)
 	}
@@ -690,15 +689,33 @@ func (t *TaskStatusTool) Run(ctx context.Context, input json.RawMessage) (string
 }
 
 // rowLocked is one line of task_status: "t1 Name: running · 1m12s · 14
-// tools · last: grep foo".
+// tools · last: grep foo". Under a lead that runs, a line for each of its
+// own subagents follows.
 func (bt *bgTask) rowLocked() string {
 	bt.parent.subMu.Lock()
 	s := *bt.st
+	var kids []SubagentStatus
+	if s.kids != nil {
+		kids = s.kids()
+	}
 	bt.parent.subMu.Unlock()
 	state := s.State
 	if bt.ended {
 		state = bt.status
 	}
+	parts := s.progress(state, bt.ended)
+	switch {
+	case bt.ended && bt.delivered:
+		parts = append(parts, "report already delivered")
+	case bt.ended && bt.dropped:
+		parts = append(parts, "stopped")
+	}
+	return bt.id + " " + s.Name + ": " + strings.Join(parts, " · ") + ownRows(kids, "  ")
+}
+
+// progress is what task_status says of a subagent: its state, how long it
+// has run (of its limit), its tool calls and, while it runs, the last.
+func (s *SubagentStatus) progress(state string, ended bool) []string {
 	parts := []string{state}
 	if !s.Started.IsZero() {
 		end := s.Ended
@@ -706,7 +723,7 @@ func (bt *bgTask) rowLocked() string {
 			end = time.Now()
 		}
 		took := end.Sub(s.Started).Round(time.Second).String()
-		if s.Limit > 0 && !bt.ended {
+		if s.Limit > 0 && !ended {
 			took += " of " + fmtLimit(s.Limit)
 		}
 		parts = append(parts, took)
@@ -714,15 +731,32 @@ func (bt *bgTask) rowLocked() string {
 	if s.Tools > 0 {
 		parts = append(parts, fmt.Sprintf("%d tool calls", s.Tools))
 	}
-	switch {
-	case !bt.ended && s.Last != "":
+	if !ended && s.Last != "" {
 		parts = append(parts, "last: "+s.Last)
-	case bt.ended && bt.delivered:
-		parts = append(parts, "report already delivered")
-	case bt.ended && bt.dropped:
-		parts = append(parts, "stopped")
 	}
-	return bt.id + " " + s.Name + ": " + strings.Join(parts, " · ")
+	return parts
+}
+
+// ownRows are the lines of a lead's own subagents under indent: one for
+// each that runs or waits to, and one for those of its run that ended.
+func ownRows(kids []SubagentStatus, indent string) string {
+	var b strings.Builder
+	var ended []string
+	for _, k := range kids {
+		switch k.State {
+		case SubDone:
+			ended = append(ended, k.Name+" (done)")
+		case SubFailed:
+			ended = append(ended, k.Name+" (failed: "+firstSentence(k.Err, 80)+")")
+		default:
+			b.WriteString("\n" + indent + "└ " + k.Name + ": " + strings.Join(k.progress(k.State, false), " · "))
+			b.WriteString(ownRows(k.Subs, indent+"  "))
+		}
+	}
+	if len(ended) > 0 {
+		b.WriteString("\n" + indent + "└ ended: " + strings.Join(ended, ", "))
+	}
+	return b.String()
 }
 
 // running reports whether any task in ids (all without ids) still runs.

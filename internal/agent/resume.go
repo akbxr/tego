@@ -37,6 +37,9 @@ type endedSub struct {
 	task  string // what it was asked, for its watchdog
 	model string // the model it was asked to run on ("" = the session's)
 	ranOn string // restored: the model it ran on last
+	// failed: its last run ended with an error (a limit, an interrupt): the
+	// one of a lead's that outlasts the lead's own run (keepFailedEnded).
+	failed bool
 
 	// Its records in the session file.
 	sess  *session.Session
@@ -214,6 +217,10 @@ func (a *Agent) takeEnded(ref string) (*endedSub, error) {
 		}
 	}
 	if idx < 0 {
+		if len(a.ended) == 0 && a.Subagent {
+			return nil, fmt.Errorf("no subagent %q to resume: none of yours is kept (one that ended without an error isn't once your own run ended, "+
+				"and none is when tego restarts); start a new one", ref)
+		}
 		if len(a.ended) == 0 {
 			return nil, fmt.Errorf("no subagent %q to resume: none can be in this session (worktree subagents can't be); start a new one", ref)
 		}
@@ -226,6 +233,16 @@ func (a *Agent) takeEnded(ref string) (*endedSub, error) {
 	e := a.ended[idx]
 	a.ended = slices.Delete(a.ended, idx, idx+1)
 	return e, nil
+}
+
+// keepFailedEnded drops the kept subagents but those whose last run ended
+// with an error, when a lead's own run ends: a lead that is resumed goes
+// on with the one its time limit cut short, and starts the others anew
+// (lead.go).
+func (a *Agent) keepFailedEnded() {
+	a.endedMu.Lock()
+	a.ended = slices.DeleteFunc(a.ended, func(e *endedSub) bool { return !e.failed })
+	a.endedMu.Unlock()
 }
 
 // forgetEnded drops the kept subagents: another session or branch.

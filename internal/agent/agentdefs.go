@@ -144,8 +144,9 @@ func oneLine(s string) string {
 }
 
 // claudeToolNames maps Claude Code's tool names to tego's. Those of the
-// session's tools (Agent, TodoWrite) match nothing in a subagent, which
-// has no such tool. A tool's own name in tego matches too (toolMatches).
+// session's tools (TodoWrite) match nothing in a subagent, which has no
+// such tool; Agent gives one the task tool (lead.go). A tool's own name in
+// tego matches too (toolMatches).
 var claudeToolNames = map[string][]string{
 	"read": {"read"}, "write": {"write"}, "edit": {"edit"}, "multiedit": {"edit"},
 	"bash": {"bash", "bash_output"}, "grep": {"grep"}, "glob": {"glob"}, "ls": {"glob"},
@@ -163,10 +164,10 @@ var spawnTools = map[string]bool{"agent": true, "task": true}
 // list, as Claude Code's built-in one is called.
 var generalAgents = map[string]bool{"general-purpose": true, "general": true}
 
-// spawns is which agents a session that runs as d may give tasks to, from
-// its tools: "Agent" (or no tools list) any, "Agent(writer, critic)" those
-// only. limited: only names; general: a task without an agent may run too
-// (Agent(writer, general-purpose)).
+// spawns is which agents a session that runs as d, or a lead, may give
+// tasks to, from its tools: "Agent" (or no tools list) any, "Agent(writer,
+// critic)" those only. limited: only names; general: a task without an
+// agent may run too (Agent(writer, general-purpose)).
 func (d *AgentDef) spawns() (names []string, limited, general bool) {
 	if d == nil || d.Tools == nil {
 		return nil, false, true

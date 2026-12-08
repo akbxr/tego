@@ -202,17 +202,9 @@ func todoPanel(c palette, todos []agent.Todo, thisTurn bool) []string {
 }
 
 // agentsPanel shows the subagents of a task call while any is queued or
-// running.
+// running, a lead's own under it.
 func agentsPanel(c palette, subs []agent.SubagentStatus, width int, cwd string) []string {
-	running, queued := 0, 0
-	for _, s := range subs {
-		switch s.State {
-		case agent.SubRunning:
-			running++
-		case agent.SubQueued:
-			queued++
-		}
-	}
+	running, queued := countAgents(subs)
 	if running+queued == 0 {
 		return nil
 	}
@@ -220,7 +212,30 @@ func agentsPanel(c palette, subs []agent.SubagentStatus, width int, cwd string) 
 	if queued > 0 {
 		head += fmt.Sprintf(" · %d queued", queued)
 	}
-	lines := []string{head + c.reset}
+	left := panelAgents
+	return append([]string{head + c.reset}, agentRows(c, subs, "  ", 2, width, cwd, &left)...)
+}
+
+// countAgents counts the subagents running and queued, those of leads too.
+func countAgents(subs []agent.SubagentStatus) (running, queued int) {
+	for _, s := range subs {
+		switch s.State {
+		case agent.SubRunning:
+			running++
+		case agent.SubQueued:
+			queued++
+		}
+		r, q := countAgents(s.Subs)
+		running, queued = running+r, queued+q
+	}
+	return running, queued
+}
+
+// agentRows draws subs as tree rows after indent (cols wide), at most
+// *left of them at all levels. Under a lead that waits for its own
+// subagents come their rows, one level in; under any other that runs, what
+// it is doing.
+func agentRows(c palette, subs []agent.SubagentStatus, indent string, cols, width int, cwd string, left *int) []string {
 	// Running first, then queued, then finished: the interesting rows stay
 	// visible when there are many.
 	order := make([]int, 0, len(subs))
@@ -231,28 +246,30 @@ func agentsPanel(c palette, subs []agent.SubagentStatus, width int, cwd string) 
 			}
 		}
 	}
-	shown := order
-	if len(shown) > panelAgents {
-		shown = shown[:panelAgents]
-	}
-	for n, i := range shown {
+	var lines []string
+	for n, i := range order {
+		if *left <= 0 {
+			return append(lines, fmt.Sprintf("%s%s└─ … %d more%s", indent, c.dim, len(order)-n, c.reset))
+		}
+		*left--
 		s := subs[i]
-		last := n == len(shown)-1 && len(shown) == len(order)
 		br, cont := "├─ ", "│  "
-		if last {
+		if n == len(order)-1 {
 			br, cont = "└─ ", "   "
 		}
-		lines = append(lines, "  "+c.dim+br+c.reset+subRow(c, s, true))
-		if s.State == agent.SubRunning && s.Last != "" {
+		lines = append(lines, indent+c.dim+br+c.reset+subRow(c, s, true))
+		if s.State != agent.SubRunning {
+			continue
+		}
+		if r, q := countAgents(s.Subs); r+q > 0 {
+			lines = append(lines, agentRows(c, s.Subs, indent+c.dim+cont+c.reset, cols+3, width, cwd, left)...)
+		} else if s.Last != "" {
 			act := shortenPaths(s.Last, cwd)
-			if lim := width - 12; lim > 10 && runewidth.StringWidth(act) > lim {
+			if lim := width - 10 - cols; lim > 10 && runewidth.StringWidth(act) > lim {
 				act = runewidth.Truncate(act, lim, "…")
 			}
-			lines = append(lines, "  "+c.dim+cont+"└ "+act+c.reset)
+			lines = append(lines, indent+c.dim+cont+"└ "+act+c.reset)
 		}
-	}
-	if rest := len(order) - len(shown); rest > 0 {
-		lines = append(lines, fmt.Sprintf("  %s└─ … %d more%s", c.dim, rest, c.reset))
 	}
 	return lines
 }
@@ -334,13 +351,9 @@ func (a *app) runningAgents() int {
 	if ag == nil {
 		return 0
 	}
-	n := len(a.runningBackground())
-	for _, s := range ag.Subagents() {
-		if s.State == agent.SubRunning || s.State == agent.SubQueued {
-			n++
-		}
-	}
-	return n
+	br, bq := countAgents(a.runningBackground())
+	r, q := countAgents(ag.Subagents())
+	return br + bq + r + q
 }
 
 // ---- transcript boxes ----
@@ -531,11 +544,34 @@ func stripSGR(s string) string {
 
 // ---- subagent viewer ----
 
-// agentsCommand lets the user pick a subagent of the latest task call, or
-// a background one, and prints what it did: its prompt, tool calls and
-// latest answer. Tab messages a running one.
+// agentNode is a subagent in a flat list of them all: a lead's own come
+// after it, one level deeper, with its names before theirs in path
+// ("Episode › Writer").
+type agentNode struct {
+	agent.SubagentStatus
+	path  string
+	depth int
+}
+
+func flattenAgents(subs []agent.SubagentStatus, lead string, depth int) []agentNode {
+	var out []agentNode
+	for _, s := range subs {
+		path := s.Name
+		if lead != "" {
+			path = lead + " › " + s.Name
+		}
+		out = append(out, agentNode{s, path, depth})
+		out = append(out, flattenAgents(s.Subs, path, depth+1)...)
+	}
+	return out
+}
+
+// agentsCommand lets the user pick a subagent of the latest task call, a
+// background one or one of a lead's own, and prints what it did: its
+// prompt, tool calls and latest answer. Tab messages a running one.
 func (a *app) agentsCommand() {
-	subs := append(a.ag.Subagents(), a.bg.Statuses()...)
+	all := func() []agentNode { return flattenAgents(append(a.ag.Subagents(), a.bg.Statuses()...), "", 0) }
+	subs := all()
 	if len(subs) == 0 {
 		a.listAgentDefs()
 		return
@@ -545,7 +581,11 @@ func (a *app) agentsCommand() {
 	sel := 0
 	running := false
 	for i, s := range subs {
-		items[i] = lineedit.PickItem{Label: stripSGR(subRow(c, s, false))}
+		label := stripSGR(subRow(c, s.SubagentStatus, false))
+		if s.depth > 0 {
+			label = strings.Repeat("  ", s.depth-1) + "└ " + label
+		}
+		items[i] = lineedit.PickItem{Label: label}
 		if p := strings.Join(strings.Fields(s.Prompt), " "); p != "" {
 			items[i].Detail = p
 		}
@@ -563,21 +603,21 @@ func (a *app) agentsCommand() {
 		return
 	}
 	// Fresh: it may have moved on while picking.
-	if fresh := append(a.ag.Subagents(), a.bg.Statuses()...); r.Index < len(fresh) && fresh[r.Index].Name == subs[r.Index].Name {
+	if fresh := all(); r.Index < len(fresh) && fresh[r.Index].path == subs[r.Index].path {
 		subs = fresh
 	}
 	if r.Action == lineedit.PickTab {
 		a.messageSubagent(subs[r.Index])
 		return
 	}
-	a.printSubagent(subs[r.Index])
+	a.printSubagent(subs[r.Index].SubagentStatus)
 }
 
 // messageSubagent asks the user for a message and gives it to s, which
 // reads it before its next request; the session's model hears of it with
 // its next request.
-func (a *app) messageSubagent(s agent.SubagentStatus) {
-	name := s.Name
+func (a *app) messageSubagent(s agentNode) {
+	name := s.path
 	if s.ID != "" {
 		name = s.ID + " " + s.Name
 	}
@@ -590,9 +630,12 @@ func (a *app) messageSubagent(s agent.SubagentStatus) {
 		return
 	}
 	var ok bool
-	if s.ID != "" {
+	switch {
+	case s.depth > 0: // a lead's own: the one this row is of
+		ok = s.Tell(text)
+	case s.ID != "":
 		ok = a.bg.Tell(s.ID, text)
-	} else {
+	default:
 		ok = a.ag.TellSubagent(s.Name, text)
 	}
 	if !ok {
@@ -631,6 +674,12 @@ func (a *app) printSubagent(s agent.SubagentStatus) {
 	}
 	for _, l := range s.Log {
 		fmt.Fprintf(&b, "%s%s●%s %s%s\n", c.cyan, c.bold, c.reset+c.cyan, shortenPaths(l, a.cwd), c.reset)
+	}
+	if own := flattenAgents(s.Subs, "", 0); len(own) > 0 { // a lead's: /agents opens each
+		fmt.Fprintf(&b, "\n%sIts subagents:%s\n", c.dim, c.reset)
+		for _, n := range own {
+			fmt.Fprintf(&b, "  %s%s\n", strings.Repeat("  ", n.depth), subRow(c, n.SubagentStatus, false))
+		}
 	}
 	if s.Text != "" {
 		b.WriteString("\n")

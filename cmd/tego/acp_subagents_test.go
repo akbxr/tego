@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -98,5 +100,66 @@ func TestACPSubagentSessions(t *testing.T) {
 	ed.mu.Unlock()
 	if len(cmds) != 1 || !strings.Contains(cmds[0], "echo hi") || on2[0] != child {
 		t.Fatalf("terminal %q on %q", cmds, on2)
+	}
+}
+
+// A lead's own subagents show in an editor as the lead does: as sessions
+// of their own, named after the lead, or as calls labelled with both names.
+func TestACPLeadsSubagents(t *testing.T) {
+	run := func(caps acp.ClientCapabilities) (*editor, string) {
+		home, project := t.TempDir(), t.TempDir()
+		t.Setenv("HOME", t.TempDir()) // no agents of the user's
+		dir := filepath.Join(project, ".tego", "agents")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, tools := range map[string]string{"lead": "Agent(worker), Read", "worker": "Bash"} {
+			def := "---\nname: " + name + "\ndescription: The " + name + "\ntools: " + tools + "\n---\nYou are the " + name + ".\n"
+			if err := os.WriteFile(filepath.Join(dir, name+".md"), []byte(def), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		model := &scripted{replies: []func(ctx context.Context) *llm.Message{
+			useTool("c1", "task", map[string]any{"tasks": []map[string]string{{"name": "Lead", "prompt": "lead the dig", "agent": "lead"}}}),
+			useTool("c2", "task", map[string]any{"tasks": []map[string]string{{"name": "Digger", "prompt": "dig into parse.go", "agent": "worker"}}}),
+			useTool("c3", "bash", map[string]any{"command": "echo hi"}),
+			func(context.Context) *llm.Message { return say("found it in parse.go") },
+			func(context.Context) *llm.Message { return say("my digger found it") },
+			func(context.Context) *llm.Message { return say("the lead's digger found it") },
+		}}
+		ed := startACPWith(t, home, model, caps)
+		sid := newACPSession(t, ed, project)
+		if out := ed.prompt(sid, "find the bug"); !strings.Contains(out, "the lead's digger found it") {
+			t.Fatalf("answer %q", out)
+		}
+		return ed, sid
+	}
+	caps := acp.ClientCapabilities{FS: acp.FileSystemCapabilities{ReadTextFile: true, WriteTextFile: true}, Terminal: true}
+	ed, sid := run(caps)
+	labelled := false
+	for _, c := range ed.seen("tool_call") {
+		labelled = labelled || c["title"] == "[Lead › Digger] bash echo hi" && c["_session"] == sid
+	}
+	if !labelled {
+		t.Fatalf("the call of a lead's subagent: %v", ed.seen("tool_call"))
+	}
+
+	caps.Subagents = &struct{}{}
+	ed, sid = run(caps)
+	ups := ed.seen("subagent_update")
+	if len(ups) != 4 || ups[0]["title"] != "Lead" || ups[1]["title"] != "Lead › Digger" || ups[1]["_session"] != sid {
+		t.Fatalf("subagent updates %v", ups)
+	}
+	lead, digger := ups[0]["sessionId"], ups[1]["sessionId"]
+	if lead == digger || ups[2]["sessionId"] != digger || ups[3]["sessionId"] != lead {
+		t.Fatalf("the digger ends before its lead: %v", ups)
+	}
+	for _, c := range ed.seen("tool_call") {
+		switch title, _ := c["title"].(string); {
+		case strings.Contains(title, "echo hi") && c["_session"] != digger:
+			t.Fatalf("the digger's call on %v", c["_session"])
+		case c["toolCallId"] == "c2" && c["_session"] != lead:
+			t.Fatalf("the lead's task call on %v", c["_session"])
+		}
 	}
 }

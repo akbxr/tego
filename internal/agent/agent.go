@@ -101,6 +101,13 @@ type Agent struct {
 	// do instead: the turn stops, its subagents included (they share it).
 	declined *atomic.Bool
 	dir      string // a subagent's worktree folder; "" for the session's
+	// A subagent's place among them (lead.go): depth is its layer below the
+	// session (1: one of the session's), tasks a lead's own task tool, endBy
+	// when a lead's subagent must end at the latest, and timeEnd when this
+	// run ends (zero: no limit), for the subagents it starts.
+	depth          int
+	tasks          *TaskTool
+	endBy, timeEnd time.Time
 	// A subagent that runs on the session's model, and at its thinking
 	// level: resumed after a /model, it follows the session.
 	sessionModel, sessionThinking bool

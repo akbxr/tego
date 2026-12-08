@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -82,6 +83,66 @@ func TestAgentsPanel(t *testing.T) {
 	subs[2].State = agent.SubDone
 	if p := agentsPanel(palette{}, subs, 100, "/w"); p != nil {
 		t.Fatalf("panel after the task: %q", p)
+	}
+}
+
+// A lead's own subagents show under it while it runs: counted with the
+// rest, one level in, and within the panel's rows. /agents lists them all.
+func TestAgentsPanelShowsALeadsSubagents(t *testing.T) {
+	start := time.Now().Add(-5 * time.Second)
+	run := func(name, last string) agent.SubagentStatus {
+		return agent.SubagentStatus{Name: name, State: agent.SubRunning, Started: start, Last: last}
+	}
+	ep1 := run("Episode1", "task Writer, Critic")
+	ep1.Agent = "lead"
+	ep1.Subs = []agent.SubagentStatus{
+		{Name: "Critic", State: agent.SubQueued},
+		run("Writer", "write /w/notes/ep1.md"),
+	}
+	done := agent.SubagentStatus{Name: "Episode0", State: agent.SubDone, Started: start, Ended: start.Add(time.Second),
+		Subs: []agent.SubagentStatus{{Name: "OldWriter", State: agent.SubDone, Started: start, Ended: start.Add(time.Second)}}}
+	subs := []agent.SubagentStatus{done, ep1, run("Solo", "grep foo")}
+	got := agentsPanel(palette{}, subs, 100, "/w")
+	want := []string{
+		" Subagents 3 running · 1 queued",
+		"  ├─ ", // Episode1 (lead), then its own
+		"  │  ├─ ",
+		"  │  │  └ write notes/ep1.md",
+		"  │  └─ ○ Critic · queued",
+		"  ├─ ", // Solo
+		"  │  └ grep foo",
+		"  └─ ✓ Episode0 · 1.0s",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d rows:\n%s", len(got), strings.Join(got, "\n"))
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(got[i], w) {
+			t.Fatalf("row %d is %q, want %q…:\n%s", i, got[i], w, strings.Join(got, "\n"))
+		}
+	}
+	if !strings.Contains(got[1], "Episode1 (lead)") || !strings.Contains(got[2], "Writer") || strings.Contains(strings.Join(got, "\n"), "OldWriter") ||
+		strings.Contains(strings.Join(got, "\n"), "task Writer, Critic") {
+		t.Fatalf("panel:\n%s", strings.Join(got, "\n"))
+	}
+
+	// More than the panel's rows, at any level: the rest is counted.
+	for i := range 6 {
+		ep1.Subs = append(ep1.Subs, run(fmt.Sprintf("Extra%d", i), ""))
+	}
+	got = agentsPanel(palette{}, []agent.SubagentStatus{ep1, run("Solo", "")}, 100, "/w")
+	all := strings.Join(got, "\n")
+	if n := strings.Count(all, "Extra"); n != panelAgents-2 || !strings.Contains(all, "  │  └─ … 3 more") || !strings.Contains(all, "  └─ … 1 more") {
+		t.Fatalf("%d extra rows:\n%s", n, all)
+	}
+
+	nodes := flattenAgents(subs, "", 0)
+	var paths []string
+	for _, n := range nodes {
+		paths = append(paths, fmt.Sprintf("%d %s", n.depth, n.path))
+	}
+	if strings.Join(paths, "; ") != "0 Episode0; 1 Episode0 › OldWriter; 0 Episode1; 1 Episode1 › Critic; 1 Episode1 › Writer; 0 Solo" {
+		t.Fatalf("flattened: %v", paths)
 	}
 }
 
