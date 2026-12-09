@@ -44,6 +44,7 @@ type Config struct {
 	MCPIdle         string                         `json:"mcp_idle,omitempty"`             // local MCP servers stop after this long unused and start at their next call (default "10m"; "off": run all session)
 	StreamIdle      string                         `json:"stream_idle_timeout,omitempty"`  // a response silent this long is given up and asked again (default "5m"; "off": wait for it however long)
 	Accounts        string                         `json:"accounts,omitempty"`             // with several logins per provider: "fallback" (default: switch on limits), "round-robin" or "expiring" (the account whose weekly quota runs out unused soonest)
+	View            string                         `json:"view,omitempty"`                 // "chat": the terminal shows prompts and answers only, a run of tool calls as one line (/view, Ctrl+O); default "full"
 	Icons           string                         `json:"icons,omitempty"`                // status-line icons: "nerd" (Nerd Font glyphs) or "unicode" (default)
 	Notify          string                         `json:"notify,omitempty"`               // "off" disables the notification (sound) when a turn finishes
 	UpdateCheck     string                         `json:"update_check,omitempty"`         // "off" stops the daily check for a newer release

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/term"
@@ -102,6 +103,14 @@ type termUI struct {
 	toolRun func(running bool)
 	// replaying: the history is being shown again, not run (mu).
 	replaying bool
+
+	// The chat view (view.go). chat is set under mu, and read without it
+	// where the footer is drawn. hidden counts the tool calls left out
+	// since the last thing shown (mu); step is what the turn does now, for
+	// the activity line (runMu).
+	chat   atomic.Bool
+	hidden int
+	step   string
 }
 
 // liveSeg is a piece of the turn on screen but not in the history yet.
@@ -188,6 +197,7 @@ func (u *termUI) OnText(d string) {
 		h()
 	}
 	u.streamed(len(d))
+	u.setStep("") // it writes its answer: that is on screen
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.recordLive(liveText, d)
@@ -204,6 +214,7 @@ func (u *termUI) ReplayText(d string) {
 
 func (u *termUI) textLocked(d string) {
 	if u.mode != modeText {
+		u.showHidden()
 		u.promptGap = false // text already opens with a blank line
 		u.endStream()
 		if !u.quiet {
@@ -231,9 +242,10 @@ func (u *termUI) OnThinking(d string) {
 		h()
 	}
 	u.streamed(len(d))
+	u.setStep("thinking")
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.recordLive(liveThinking, d)
+	u.recordLive(liveThinking, d) // hidden in the chat view, and there for a switch to the full one
 	u.thinkingLocked(d)
 }
 
@@ -248,6 +260,12 @@ func (u *termUI) ReplayThinking(d string) {
 }
 
 func (u *termUI) thinkingLocked(d string) {
+	if u.chat.Load() {
+		if u.mode != modeNone {
+			u.endStream() // text after it starts a paragraph of its own
+		}
+		return
+	}
 	if u.mode != modeThinking {
 		u.endStream()
 		u.mode = modeThinking
@@ -343,11 +361,13 @@ func (u *termUI) showLive(segs []liveSeg) {
 // command may be running.
 func (u *termUI) closeStream() {
 	u.mu.Lock()
+	u.showHidden()
 	u.endStream()
 	u.mu.Unlock()
 }
 
-func (u *termUI) OnToolStart(string) {
+func (u *termUI) OnToolStart(name string) {
+	u.setStep(u.stepLabel(name, nil)) // the model writes the call
 	u.mu.Lock()
 	u.endStream()
 	u.mu.Unlock()
@@ -355,6 +375,7 @@ func (u *termUI) OnToolStart(string) {
 
 func (u *termUI) OnToolCall(name string, input json.RawMessage) {
 	u.endWrite() // the call is complete: its own box follows
+	u.setStep(u.stepLabel(name, input))
 	u.toolCall(name, input, false)
 	if h := u.toolRun; h != nil {
 		h(true)
@@ -369,6 +390,10 @@ func (u *termUI) ReplayToolCall(name string, input json.RawMessage) {
 func (u *termUI) toolCall(name string, input json.RawMessage, replay bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.chat.Load() {
+		u.hideCall(name, input, replay)
+		return
+	}
 	u.endStream()
 	if u.boxed(name) {
 		if !replay {
@@ -415,6 +440,7 @@ func (u *termUI) OnToolResult(name string, input json.RawMessage, output string,
 	if hook := u.onTurnEnd; hook != nil && (name == "todo" || name == "rewind") {
 		defer hook() // after mu is released (deferred calls run LIFO)
 	}
+	u.setStep("")
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.live = append(u.live, liveSeg{kind: liveResult, name: name, input: input, text: output, isErr: isErr})
@@ -432,6 +458,10 @@ func (u *termUI) ReplayToolResult(name string, input json.RawMessage, output str
 }
 
 func (u *termUI) toolResultLocked(name string, input json.RawMessage, output string, isErr bool) {
+	if u.chat.Load() {
+		u.hideResult(name)
+		return
+	}
 	if u.boxed(name) {
 		u.boxResultLocked(name, input, output, isErr)
 		return
@@ -562,6 +592,7 @@ func (u *termUI) OnInfo(msg string) {
 }
 
 func (u *termUI) infoLocked(msg string) {
+	u.showHidden()
 	u.endStream()
 	fmt.Fprintf(u.diag, "%s%s%s\n", u.dc.yellow, msg, u.dc.reset)
 }
@@ -570,6 +601,7 @@ func (u *termUI) infoLocked(msg string) {
 func (u *termUI) AsideAsked(question string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.showHidden()
 	u.endStream()
 	fmt.Fprintf(u.diag, "%s◇ btw: %s (answering…)%s\n", u.dc.dim, oneLineCut(question, 100), u.dc.reset)
 }
@@ -584,6 +616,7 @@ func (u *termUI) Aside(question, answer string) {
 }
 
 func (u *termUI) asideLocked(question, answer string) {
+	u.showHidden()
 	u.endStream()
 	fmt.Fprintf(u.diag, "%s◆ btw:%s %s%s%s\n", u.dc.cyan+u.dc.bold, u.dc.reset, u.dc.cyan, oneLineCut(question, 160), u.dc.reset)
 	if u.md == nil { // not a terminal: raw text
@@ -599,6 +632,7 @@ func (u *termUI) asideLocked(question, answer string) {
 func (u *termUI) Errorf(format string, a ...any) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.showHidden()
 	u.endStream()
 	fmt.Fprintf(u.diag, "%serror:%s %s\n", u.dc.red+u.dc.bold, u.dc.reset+u.dc.red, fmt.Sprintf(format, a...)+u.dc.reset)
 }
@@ -606,15 +640,18 @@ func (u *termUI) Errorf(format string, a ...any) {
 func (u *termUI) Dim(format string, a ...any) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.showHidden()
 	u.endStream()
 	fmt.Fprintf(u.diag, "%s%s%s\n", u.dc.dim, fmt.Sprintf(format, a...), u.dc.reset)
 }
 
 func (u *termUI) Finish() {
 	u.mu.Lock()
+	u.showHidden()
 	u.endStream()
 	u.mu.Unlock()
 	u.setRunning("") // a turn that ended without the result (aborted, failed)
+	u.setStep("")
 	u.endWrite()
 }
 

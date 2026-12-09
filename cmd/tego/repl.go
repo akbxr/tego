@@ -28,6 +28,7 @@ var builtinCommands = []struct{ name, icon, help string }{
 	{"undo", "↶", "Put the files back as they were before a prompt of this session"},
 	{"plan", "⏸", "Plan mode: investigate and propose, change nothing until you approve (Shift+Tab toggles)"},
 	{"permissions", "⛉", "Which tool calls wait for your approval: /permissions [yolo|edits|ask]"},
+	{"view", "☰", "Chat view: prompts and answers only, a run of tool calls as one line: /view [chat|full] (Ctrl+O switches)"},
 	{"tree", "⑂", "Navigate the session tree (switch branches)"},
 	{"extensions", "◆", "Extensions: what runs, with its tools and commands; /extensions trust runs the project's"},
 	// agent before agents: "/agent" and enter takes the first match.
@@ -183,6 +184,8 @@ func (a *app) repl(initial string) error {
 				a.restorePending(ev.Text)
 			case lineedit.EvBackTab:
 				a.setPlan(!a.plan.Load())
+			case lineedit.EvCtrlO:
+				a.setView(!a.ui.chat.Load())
 			}
 		case res := <-a.loginDone:
 			a.finishLogin(res)
@@ -523,7 +526,7 @@ func (a *app) banner() {
 		model = "no model yet"
 	}
 	fmt.Fprintf(a.out, "%stego%s %s%s · %s%s\n", c.bold+c.magenta, c.reset, c.dim, version, model, c.reset)
-	fmt.Fprintf(a.out, "%s/help commands · /model · /resume · !cmd shell · esc interrupts · esc esc rewinds · shift+enter newline · while working: enter steers, alt+enter queues · ctrl+v pastes images%s\n", c.dim, c.reset)
+	fmt.Fprintf(a.out, "%s/help commands · /model · /resume · !cmd shell · esc interrupts · esc esc rewinds · shift+enter newline · while working: enter steers, alt+enter queues · ctrl+v pastes images · ctrl+o chat view%s\n", c.dim, c.reset)
 }
 
 // updateBanner tells the user a newer release exists, under the banner.
@@ -742,6 +745,8 @@ func (a *app) command(line string, done chan<- error) bool {
 			break
 		}
 		a.setPermissions(args)
+	case "view":
+		a.viewCommand(args)
 	case "compact":
 		a.jobMsg = "Compacting the conversation"
 		a.startJob(done, func(ctx context.Context) error { return a.ag.Compact(ctx, args) })

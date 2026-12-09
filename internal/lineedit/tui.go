@@ -28,6 +28,7 @@ const (
 	EvFollowUp                   // Alt+Enter while busy (SetBusy): Text is the buffer (buffer cleared)
 	EvDequeue                    // Alt+Up: Text is the buffer (left as is), for restoring queued messages
 	EvBackTab                    // Shift+Tab while no suggestion popup is open
+	EvCtrlO                      // Ctrl+O while no picker is open
 )
 
 // Event is one input event delivered on TUI.Events.
@@ -625,6 +626,9 @@ func (t *TUI) dispatch(k key, more bool) (Event, bool) {
 	}
 	if k.kind == keyBackTab && !t.sess.sug.visible() {
 		return Event{Kind: EvBackTab}, true
+	}
+	if k.kind == keyCtrlO {
+		return Event{Kind: EvCtrlO}, true
 	}
 	if k.kind == keyAltEnter {
 		if t.busy && strings.TrimSpace(t.sess.buf.String()) != "" {

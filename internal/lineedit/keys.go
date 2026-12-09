@@ -41,6 +41,7 @@ const (
 	keyCtrlR    // Ctrl+R (pickers: rename)
 	keyCtrlS    // Ctrl+S (pickers: sort)
 	keyBackTab  // Shift+Tab
+	keyCtrlO    // Ctrl+O (EvCtrlO)
 )
 
 type key struct {
@@ -108,6 +109,8 @@ func controlKey(c byte) key {
 		return key{kind: keyEnter}
 	case 0x0e:
 		return key{kind: keyDown}
+	case 0x0f:
+		return key{kind: keyCtrlO}
 	case 0x10:
 		return key{kind: keyUp}
 	case 0x15:

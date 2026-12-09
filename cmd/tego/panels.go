@@ -51,9 +51,12 @@ func (a *app) panel(width int) []string {
 		return nil
 	}
 	c := a.status.c
-	live := a.ui.writingBox(width) // an edit or write being written
-	if cmd, since, tail := a.ui.runningBash(); cmd != "" {
-		live = a.ui.runningBox(cmd, time.Since(since), tail, width)
+	var live []string
+	if !a.ui.chat.Load() { // the chat view names the step in the activity line instead
+		live = a.ui.writingBox(width) // an edit or write being written
+		if cmd, since, tail := a.ui.runningBash(); cmd != "" {
+			live = a.ui.runningBox(cmd, time.Since(since), tail, width)
+		}
 	}
 	if box := a.ui.approvalLive(width); box != nil {
 		live = box // a call waiting for the user: what it would do

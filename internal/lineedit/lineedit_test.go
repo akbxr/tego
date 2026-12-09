@@ -229,6 +229,20 @@ func TestEditKeys(t *testing.T) {
 	}
 }
 
+// Ctrl+O is an event of its own, in the legacy encoding and in the kitty
+// protocol's, and types nothing.
+func TestCtrlO(t *testing.T) {
+	tt := newTestTUI(Options{}, 80, 24)
+	for _, seq := range []string{"\x0f", "\x1b[111;5u"} {
+		if evs := tt.feed(seq); len(evs) != 1 || evs[0].Kind != EvCtrlO {
+			t.Fatalf("%q: events %+v", seq, evs)
+		}
+	}
+	if evs := tt.feed("a\x0fb\r"); len(evs) != 2 || evs[0].Kind != EvCtrlO || evs[1].Kind != EvSubmit || evs[1].Text != "ab" {
+		t.Fatalf("events %+v", evs)
+	}
+}
+
 func TestShiftTab(t *testing.T) {
 	tt := newTestTUI(Options{}, 80, 24)
 	for _, seq := range []string{"\x1b[Z", "\x1b[9;2u"} { // legacy, kitty

@@ -407,7 +407,9 @@ func run() error {
 		app.ui.onTurnEnd = app.refreshStatus
 		app.ui.beforeStream = app.redrawIfResized
 		app.ui.toolRun = app.toolRunning
+		app.ui.chat.Store(cfg.View == viewChat)
 		app.status.rate = app.ui.rate
+		app.status.chat, app.status.step = app.ui.chat.Load, app.ui.currentStep
 	} else {
 		app.ui = newPrintUI()
 	}

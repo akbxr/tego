@@ -40,6 +40,8 @@ tego -m openai-codex/gpt-5.6 -t high # model and thinking level
 
 **An inline UI.** No full-screen takeover, so scrollback, search and copy work as usual. Markdown, code and diffs render in place. A footer shows the model, git branch, context use and tokens. You can type while the agent works. Enter steers the running turn and Alt+Enter queues a follow-up. `/btw <question>` is answered at once from the conversation so far, the tool calls running included, without tools and without the turn or the next prompt seeing it; it reads the conversation's prompt cache, so on a 13k-token conversation a side question cost 150 new input tokens. Questions in a row form a side thread.
 
+**A chat view.** `/view chat`, or Ctrl+O, shows the conversation and little else: your prompts, the model's answers and tego's own notices. Thinking is hidden, and a run of tool calls is one line, `⋯ 9 tool calls`. The footer says what the turn does meanwhile (`Working… 12s · bash go test ./...`), and the TODO and Subagents panels stay. A call that waits for your approval still shows what it would do. `/view full` or Ctrl+O again brings everything back, mid-turn too: the conversation is drawn again from the session, so hiding a call loses nothing. The choice is saved as `"view"` in the config.
+
 **Tools.** `read`, `write`, `edit`, `bash`, `grep`, `glob`, `web_search`, parallel subagents and a live todo list. One edit call can change several places in a file. Bash streams its output, and `background: true` keeps a dev server running between turns. Read-only calls run in parallel.
 
 **Background shells.** A background shell counts as running while any process it started is alive. A plain command that leaves something running, such as `npm run dev &`, has it kept as a background shell too, so nothing outlives tego unseen. When a turn ends with shells it started still running, tego reminds the model once to stop them or tell you where they run. The header shows the port of a lone server (`▶ bg :3000`). `/tasks` shows each shell's output and lets you stop it. A subagent's shells stop when it finishes, and all of them stop when tego exits. If tego crashes, the next tego offers to stop what it left running. `web_search` uses the provider's own search on Anthropic, Codex and Antigravity, and Exa, Brave, Tavily or DuckDuckGo elsewhere.
@@ -133,6 +135,7 @@ In my benchmarks, 3 runs per task, tego cost 44% less than oh-my-pi with Sonnet 
   },
   "permissions": "yolo",
   "accounts": "fallback",
+  "view": "full",
   "icons": "unicode",
   "providers": {
     "lmstudio": { "kind": "openai", "base_url": "http://localhost:1234/v1" }
@@ -194,6 +197,7 @@ A response's output limit covers its thinking and its answer. On Claude it is 64
 | `/plan [prompt]` | Plan mode on or off, also Shift+Tab |
 | `/fast [on\|off]` | Fast mode on or off, Claude Opus 4.8+ |
 | `/permissions [yolo\|edits\|ask]` | Which tool calls wait for your approval |
+| `/view [chat\|full]` | Chat view: prompts and answers only, a run of tool calls as one line; also Ctrl+O |
 | `/compact`, `/retry` | Summarise the context, retry a failed turn |
 | `/login`, `/accounts`, `/usage` | Accounts and subscription limits |
 | `/stats`, `/mcp`, `/skills` | Usage, MCP servers, skills |

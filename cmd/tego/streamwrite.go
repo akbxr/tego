@@ -63,6 +63,7 @@ func (u *termUI) OnToolDelta(id, name, chunk string) {
 // anew), and the notice ends the cut-off text, which stays on screen.
 func (u *termUI) OnStreamRestart(note string) {
 	u.endWrite()
+	u.setStep("")
 	u.OnInfo(note)
 }
 

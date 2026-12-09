@@ -51,6 +51,8 @@ type statusBar struct {
 	plan      func() bool   // plan mode is on
 	goal      func() string // the /goal segment, "" without one
 	role      func() string // the agent the session runs as, "" if none
+	chat      func() bool   // the chat view is on (view.go)
+	step      func() string // in the chat view, what the turn does now ("" between steps)
 }
 
 func newStatusBar(c palette, cwd string, ic iconSet) *statusBar {
@@ -164,6 +166,9 @@ func (b *statusBar) status(width int) []string {
 	if s.perms != "" && s.perms != agent.PermYolo {
 		parts = append(parts, c.cyan+"⛉ "+s.perms+c.reset)
 	}
+	if b.chat != nil && b.chat() {
+		parts = append(parts, c.cyan+"☰ chat view"+c.reset) // tool calls are hidden: Ctrl+O shows them
+	}
 	if s.todoTotal > 0 {
 		parts = append(parts, fmt.Sprintf("%s☑ %d/%d%s", c.green, s.todoDone, s.todoTotal, c.reset))
 	}
@@ -178,8 +183,13 @@ func (b *statusBar) status(width int) []string {
 
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// activity is shown above the header while a turn runs.
-func (b *statusBar) activity(int) string {
+// stepCells bounds the step in the activity line: room for most commands
+// and paths, and the time stays in view on a narrow terminal.
+func stepCells(width int) int { return min(max(width-40, 16), 56) }
+
+// activity is shown above the header while a turn runs. In the chat view
+// it also names what the turn does now, as nothing else on screen does.
+func (b *statusBar) activity(width int) string {
 	s := b.snapshot()
 	c := b.c
 	if !s.busy {
@@ -189,6 +199,11 @@ func (b *statusBar) activity(int) string {
 	// One cell in from the edge, like the status line below it.
 	frame := int(el / (100 * time.Millisecond))
 	line := fmt.Sprintf(" %s%s%s %s %s%.1fs", c.magenta, spinner[frame%len(spinner)], c.reset, glow(c, "Working…", frame), c.dim, el.Seconds())
+	if b.step != nil {
+		if st := b.step(); st != "" {
+			line += " · " + c.reset + c.cyan + runewidth.Truncate(st, stepCells(width), "…") + c.reset + c.dim
+		}
+	}
 	if b.rate != nil {
 		if r := b.rate(); r > 0 {
 			line += fmt.Sprintf(" · %.0f tok/s", r)
