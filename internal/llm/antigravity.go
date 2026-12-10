@@ -1187,6 +1187,11 @@ var agListSkip = map[string]bool{"chat_20706": true, "chat_23310": true, "gemini
 
 var agEffortSuffixRe = regexp.MustCompile(`^(.+)-(low|medium|high|xhigh|tiered)$`)
 
+// ModelsVaryByAccount: a paid plan brings models the free one lacks
+// (gemini-4-neon and -carbon, listed as "-disabled" there), so a pool
+// asks each account for its list.
+func (p *antigravityProvider) ModelsVaryByAccount() bool { return true }
+
 // ListModels queries v1internal:fetchAvailableModels, dropping internal,
 // tab-completion, image-generation and disabled models and folding the
 // per-effort variants into one id each.

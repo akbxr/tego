@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -47,15 +48,35 @@ func (q quota) String(now time.Time) string {
 	return s
 }
 
+// tierApplies reports whether a limit of tier counts for model. A limit
+// without a tier is every model's. A tier names the family it is for as
+// the model's id has it, or several ("Claude, GPT"); model "" has none.
+func tierApplies(tier, model string) bool {
+	if tier == "" {
+		return true
+	}
+	if model == "" {
+		return false
+	}
+	m := strings.ToLower(model)
+	for _, t := range strings.Split(strings.ToLower(tier), ",") {
+		if t = strings.TrimSpace(t); t != "" && strings.Contains(m, t) {
+			return true
+		}
+	}
+	return false
+}
+
 // weeklyQuota reads r's weekly limits that apply to model: shared ones and
-// those of model's tier ("Fable", "Opus"). model "" takes shared ones only.
+// those of model's tier ("Fable", "Opus"; on Antigravity "Gemini" or
+// "Claude, GPT"). model "" takes shared ones only.
 func weeklyQuota(r *UsageReport, model string, now time.Time) (quota, bool) {
 	q, found := quota{left: 1}, false
 	for _, l := range r.Limits {
 		if l.Window != "7d" || l.Used < 0 || (!l.ResetsAt.IsZero() && l.ResetsAt.Before(now)) {
 			continue
 		}
-		if l.Tier != "" && (model == "" || !strings.Contains(strings.ToLower(model), strings.ToLower(l.Tier))) {
+		if !tierApplies(l.Tier, model) {
 			continue
 		}
 		if left := max(0, 1-l.Used); !found || left < q.left {
@@ -65,14 +86,45 @@ func weeklyQuota(r *UsageReport, model string, now time.Time) (quota, bool) {
 	return q, found
 }
 
-// burstFullUp reports a short window (5 hours) nearly used up.
-func burstFullUp(r *UsageReport, now time.Time) bool {
+// burstFullUp reports a short window (5 hours) that applies to model
+// nearly used up.
+func burstFullUp(r *UsageReport, model string, now time.Time) bool {
 	for _, l := range r.Limits {
-		if strings.HasSuffix(l.Window, "h") && l.Used >= burstFull && (l.ResetsAt.IsZero() || l.ResetsAt.After(now)) {
+		if strings.HasSuffix(l.Window, "h") && l.Used >= burstFull && (l.ResetsAt.IsZero() || l.ResetsAt.After(now)) && tierApplies(l.Tier, model) {
 			return true
 		}
 	}
 	return false
+}
+
+// ranked is an account the expiring strategy may use, with the weekly
+// quota that binds for the model.
+type ranked struct {
+	i int
+	q quota
+}
+
+// expiringRank lists the accounts a prompt for model may go to, the one
+// that loses the most unused first: those whose limits are known, that
+// don't rest, offer the model, and have quota left in the week and in the
+// 5 hours. Equal ones keep their order. p.mu is held.
+func (p *Pool) expiringRank(model string, now time.Time) []ranked {
+	var out []ranked
+	for i, m := range p.members {
+		if m.usage == nil || now.Before(m.coolUntil) || p.lacking(i, model) || burstFullUp(m.usage, model, now) {
+			continue
+		}
+		q, ok := weeklyQuota(m.usage, model, now)
+		if !ok {
+			q = quota{left: 1} // no weekly limit reported: nothing to lose soon
+		}
+		if q.left <= weekEmpty {
+			continue
+		}
+		out = append(out, ranked{i, q})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].q.rate(now) > out[b].q.rate(now) })
+	return out
 }
 
 // expiringPick is pick for the expiring strategy; p.mu is held.
@@ -82,30 +134,15 @@ func (p *Pool) expiringPick(req *Request, newTurn bool) (int, string) {
 		return prev, ""
 	}
 	now := p.now()
-	best, bestRate := -1, -1.0
-	var bestQuota quota
-	for i, m := range p.members {
-		if m.usage == nil || now.Before(m.coolUntil) || p.lacking(i, req.Model) || burstFullUp(m.usage, now) {
-			continue
-		}
-		q, ok := weeklyQuota(m.usage, req.Model, now)
-		if !ok {
-			q = quota{left: 1} // no weekly limit reported: nothing to lose soon
-		}
-		if q.left <= weekEmpty {
-			continue
-		}
-		if r := q.rate(now); r > bestRate {
-			best, bestRate, bestQuota = i, r, q
-		}
-	}
 	from := p.current
 	if had {
 		from = prev
 	}
-	if best < 0 { // no limits read: as fallback does
+	rank := p.expiringRank(req.Model, now)
+	if len(rank) == 0 { // no limits read: as fallback does
 		return from, ""
 	}
+	best, bestQuota := rank[0].i, rank[0].q
 	// A session's first prompt and its title go out together, both
 	// moving from the account last used: one line says so.
 	label := p.members[best].Label

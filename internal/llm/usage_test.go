@@ -117,6 +117,34 @@ func TestAntigravityUsage(t *testing.T) {
 		r.Limits[2].Label != "Claude & GPT (shared) (5 Hour)" || r.Limits[2].Used != 0 || r.Limits[2].Window != "5h" {
 		t.Fatalf("limits = %v / %+v", got, r.Limits)
 	}
+	// Each group's limits are for its own models.
+	if r.Limits[0].Tier != "Claude, GPT" || r.Limits[1].Tier != "Gemini" || r.Limits[2].Tier != "Claude, GPT" {
+		t.Fatalf("tiers = %+v", r.Limits)
+	}
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	if q, ok := weeklyQuota(r, "gemini-4-neon", now); !ok || q.left < 0.899 || q.left > 0.901 {
+		t.Fatalf("Gemini's week: %+v %v", q, ok)
+	}
+	if q, ok := weeklyQuota(r, "claude-opus-5-5", now); !ok || q.left != 0 {
+		t.Fatalf("Claude's week: %+v %v", q, ok)
+	}
+
+	// An account that has to be verified: the first endpoint says so, and
+	// the fallback's error page doesn't replace that.
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		if r.URL.Path == "/first" {
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED"}}`))
+			return
+		}
+		_, _ = w.Write([]byte("<!DOCTYPE html><html lang=en><title>Error 403</title>"))
+	}))
+	defer refusing.Close()
+	antigravityQuotaURLs = []string{refusing.URL + "/first", refusing.URL + "/second"}
+	if _, err := FetchUsage(context.Background(), "google-antigravity", "tok", "proj"); err == nil || err.Error() != "HTTP 403: Verify your account to continue." {
+		t.Fatalf("err = %v", err)
+	}
+	antigravityQuotaURLs = []string{srv.URL + "/quota"}
 	if _, err := FetchUsage(context.Background(), "google-antigravity", "tok", ""); err == nil {
 		t.Fatal("expected an error without a project")
 	}

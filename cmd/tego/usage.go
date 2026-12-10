@@ -308,7 +308,7 @@ func (a *app) usageCommand() {
 	all := fetchUsage(context.Background(), a.cfg, a.store)
 	active := map[string]string{}
 	if pool, ok := a.ag.Provider.(*llm.Pool); ok {
-		for _, st := range pool.Status() {
+		for _, st := range pool.Status("") {
 			if st.Active {
 				active[a.ag.ProviderName] = st.Label
 			}

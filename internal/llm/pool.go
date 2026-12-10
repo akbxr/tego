@@ -49,6 +49,7 @@ type Pool struct {
 	lastUse  map[string]time.Time // session -> its last answered request
 	told     string               // expiring: the account last picked or said, so concurrent requests say it once
 	fetching chan struct{}        // closed when the usage refresh in flight ends
+	listing  chan struct{}        // closed when the read of the model lists in flight ends
 	now      func() time.Time
 }
 
@@ -64,11 +65,28 @@ type poolMember struct {
 	// lacks: models the account answered 404 for, until when that is
 	// believed (Antigravity gives gemini-4-neon to some accounts only).
 	lacks map[string]time.Time
+	// models: what the account lists, read where a provider's accounts
+	// differ (refreshModels); nil when not read. modelsNext is when it is
+	// read again.
+	models     map[string]bool
+	modelsNext time.Time
 }
 
 // lacksFor is how long an account that answered 404 for a model is not
 // asked for it again: access to a model can come later.
 const lacksFor = time.Hour
+
+const (
+	modelsFresh   = time.Hour       // an account's model list is read again after this
+	modelsRetry   = 5 * time.Minute // ... and this after a read that failed
+	modelsTimeout = 4 * time.Second // the longest a request waits for the lists
+)
+
+// modelsVary is a provider whose accounts offer different models. A pool
+// of them asks each account for its list before it chooses one, so a
+// request starts on an account that has the model instead of finding out
+// by a 404 which do not.
+type modelsVary interface{ ModelsVaryByAccount() bool }
 
 // isModelMissing reports a 404: the account doesn't offer the model.
 func isModelMissing(err error) bool {
@@ -76,10 +94,140 @@ func isModelMissing(err error) bool {
 	return errors.As(err, &ae) && ae.Status == http.StatusNotFound
 }
 
-// lacking reports whether account i is believed not to offer model.
+// lacking reports whether account i is believed not to offer model: it
+// answered 404 for it lately, or its list is without it while another
+// account's has it. A name no list has (a raw id) says nothing of anyone.
 // Callers hold p.mu.
 func (p *Pool) lacking(i int, model string) bool {
-	return p.now().Before(p.members[i].lacks[model])
+	m := p.members[i]
+	if p.now().Before(m.lacks[model]) {
+		return true
+	}
+	if m.models == nil || m.models[model] {
+		return false
+	}
+	for _, o := range p.members {
+		if o.models[model] {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshModels reads the model lists that are due, at most modelsTimeout
+// long, where the provider's accounts differ in what they offer. One read
+// runs at a time; others wait for it.
+func (p *Pool) refreshModels(ctx context.Context) {
+	if len(p.members) < 2 {
+		return
+	}
+	if v, ok := p.members[0].Provider.(modelsVary); !ok || !v.ModelsVaryByAccount() {
+		return
+	}
+	p.mu.Lock()
+	if wait := p.listing; wait != nil {
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+		return
+	}
+	now := p.now()
+	var due []*poolMember
+	for _, m := range p.members {
+		if _, ok := m.Provider.(ModelLister); ok && !now.Before(m.modelsNext) {
+			due = append(due, m)
+		}
+	}
+	if len(due) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	p.listing = done
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, modelsTimeout)
+	defer cancel()
+	type result struct {
+		m   *poolMember
+		ids []string
+	}
+	results := make(chan result, len(due))
+	for _, m := range due {
+		go func() {
+			ids, err := m.Provider.(ModelLister).ListModels(ctx)
+			if err != nil {
+				ids = nil
+			}
+			results <- result{m, ids}
+		}()
+	}
+	got := map[*poolMember][]string{}
+	for range due {
+		select {
+		case res := <-results:
+			got[res.m] = res.ids
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	p.mu.Lock()
+	now = p.now()
+	for _, m := range due {
+		ids := got[m]
+		if len(ids) == 0 { // failed, or late: what was known stands
+			m.modelsNext = now.Add(modelsRetry)
+			continue
+		}
+		m.models = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			m.models[id] = true
+		}
+		m.modelsNext = now.Add(modelsFresh)
+	}
+	p.listing = nil
+	p.mu.Unlock()
+	close(done)
+}
+
+// order is the accounts a request tries, start first. In expiring mode
+// the others follow as that strategy ranks them, so an account that is
+// limited hands over to the one the pick would have chosen without it;
+// the rest, and in the other modes all of them, follow in rotation order.
+func (p *Pool) order(req *Request, start int) []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.members)
+	out, seen := make([]int, 0, n), make([]bool, n)
+	add := func(i int) {
+		if !seen[i] {
+			seen[i], out = true, append(out, i)
+		}
+	}
+	add(start)
+	if p.strategy == StrategyExpiring {
+		for _, r := range p.expiringRank(req.Model, p.now()) {
+			add(r.i)
+		}
+	}
+	for k := 1; k < n; k++ {
+		add((start + k) % n)
+	}
+	return out
+}
+
+// limitReason is err's first line for a note, cut short unless it carries
+// a link: the page an account has to be verified on is no use in part.
+func limitReason(err error) string {
+	s := firstLine(err.Error())
+	if strings.Contains(s, "https://") {
+		return truncate(s, 600)
+	}
+	return truncate(s, 100)
 }
 
 func NewPool(name, strategy string, members []PoolMember) *Pool {
@@ -241,8 +389,16 @@ func isPromptMessage(m Message) bool {
 }
 
 func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*Message, error) {
+	// What the choice goes by: the accounts' model lists, and for a new
+	// prompt in expiring mode their limits, read side by side. Both are
+	// kept, so most requests read neither.
 	if p.strategy == StrategyExpiring && isNewTurn(req) {
+		listed := make(chan struct{})
+		go func() { defer close(listed); p.refreshModels(ctx) }()
 		p.refreshUsage(ctx)
+		<-listed
+	} else {
+		p.refreshModels(ctx)
 	}
 	start, note := p.pick(req)
 	if note != "" && p.OnSwitch != nil {
@@ -326,7 +482,7 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 		if !IsAccountLimit(err) {
 			return msg, err, true
 		}
-		d, reason := cooldown(err), truncate(firstLine(err.Error()), 100)
+		d, reason := cooldown(err), limitReason(err)
 		p.mu.Lock()
 		m.coolUntil, m.reason, m.rateLimited = p.now().Add(d), reason, isRateLimit(err)
 		p.mu.Unlock()
@@ -336,15 +492,15 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 		lastErr, lastMsg = err, msg
 		return msg, err, false
 	}
-	// Accounts not resting first, in rotation order. Those known not to
-	// offer the model come only when no other is left: that may have
+	// Accounts not resting first, in the strategy's order. Those known not
+	// to offer the model come only when no other is left: that may have
 	// changed.
+	order := p.order(req, start)
 	for _, lackers := range []bool{false, true} {
 		if lackers && tried > 0 {
 			break
 		}
-		for k := range n {
-			i := (start + k) % n
+		for _, i := range order {
 			p.mu.Lock()
 			lacks := p.lacking(i, req.Model)
 			p.mu.Unlock()
@@ -447,17 +603,20 @@ type AccountStatus struct {
 	CoolUntil time.Time
 	Reason    string
 	Quota     string // expiring strategy: its weekly quota, e.g. "80% of the week left, resets in 11h"
+	Lacks     bool   // it is believed not to offer the model asked about
 }
 
-func (p *Pool) Status() []AccountStatus {
+// Status reports on every account; model is the one in use, which the
+// weekly quota that binds and Lacks go by ("": limits every model shares).
+func (p *Pool) Status(model string) []AccountStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]AccountStatus, len(p.members))
 	now := p.now()
 	for i, m := range p.members {
-		out[i] = AccountStatus{Label: m.Label, Active: i == p.current, CoolUntil: m.coolUntil, Reason: m.reason}
+		out[i] = AccountStatus{Label: m.Label, Active: i == p.current, CoolUntil: m.coolUntil, Reason: m.reason, Lacks: model != "" && p.lacking(i, model)}
 		if p.strategy == StrategyExpiring && m.usage != nil {
-			if q, ok := weeklyQuota(m.usage, "", now); ok {
+			if q, ok := weeklyQuota(m.usage, model, now); ok {
 				out[i].Quota = q.String(now)
 			}
 		}

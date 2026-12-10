@@ -15,7 +15,7 @@ import (
 type UsageLimit struct {
 	Label    string    // e.g. "Claude 5 Hour", "Gemini (Weekly)"
 	Window   string    // short window id for capacity sums: "5h", "7d", "Monthly"…
-	Tier     string    // model tier the limit is scoped to ("Fable"), "" for shared limits
+	Tier     string    // model family the limit is scoped to ("Fable"; several as "Claude, GPT"), "" for shared limits
 	Used     float64   // fraction used, 0..1; negative when not reported
 	ResetsAt time.Time // zero when unknown
 	Detail   string    // optional amount text, e.g. "$3.20 / $50.00"
@@ -361,8 +361,13 @@ func antigravityUsage(ctx context.Context, token, projectID string) (*UsageRepor
 	}
 	var err error
 	for _, url := range antigravityQuotaURLs {
-		if err = usageRequest(ctx, http.MethodPost, url, strings.NewReader(string(body)), h.Clone(), &p); err == nil {
+		e := usageRequest(ctx, http.MethodPost, url, strings.NewReader(string(body)), h.Clone(), &p)
+		if e == nil {
+			err = nil
 			break
+		}
+		if err == nil {
+			err = e // the first says why ("Verify your account to continue."); the fallback answers with a page
 		}
 	}
 	if err != nil {
@@ -376,13 +381,16 @@ func antigravityUsage(ctx context.Context, token, projectID string) (*UsageRepor
 		window, wlabel := antigravityWindow(b.Window + " " + b.DisplayName)
 		id, g := strings.ToLower(b.BucketID), strings.ToLower(group)
 		name := cmpOr(group, b.DisplayName, "Usage")
+		// Each group of models has limits of its own: the tier says whose,
+		// so a Gemini prompt isn't held back by what Claude used.
+		tier := ""
 		switch {
 		case strings.HasPrefix(id, "gemini-") || strings.Contains(g, "gemini"):
-			name = "Gemini"
+			name, tier = "Gemini", "Gemini"
 		case strings.HasPrefix(id, "3p-") || strings.Contains(g, "claude") || strings.Contains(g, "gpt"):
-			name = "Claude & GPT (shared)"
+			name, tier = "Claude & GPT (shared)", "Claude, GPT"
 		}
-		l := UsageLimit{Label: name + " (" + wlabel + ")", Window: window, Used: -1, ResetsAt: parseTime(b.ResetTime)}
+		l := UsageLimit{Label: name + " (" + wlabel + ")", Window: window, Tier: tier, Used: -1, ResetsAt: parseTime(b.ResetTime)}
 		switch {
 		case b.RemainingFraction != nil:
 			l.Used = 1 - min(max(*b.RemainingFraction, 0), 1)

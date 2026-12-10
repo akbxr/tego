@@ -37,7 +37,7 @@ func (a *app) accountsCommand(args string) {
 	fmt.Fprintf(a.out, "mode: %s%s%s  (fallback = stay on one account, switch when it hits a limit · round-robin = next account for each new prompt · expiring = a new prompt goes to the account whose weekly quota would go unused soonest)\n", c.bold, mode, c.reset)
 	var live []llm.AccountStatus
 	if pool, ok := a.ag.Provider.(*llm.Pool); ok {
-		live = pool.Status()
+		live = pool.Status(a.ag.Model)
 	}
 	any := false
 	for _, provider := range a.store.Providers() {
@@ -53,6 +53,9 @@ func (a *app) accountsCommand(args string) {
 					}
 					if st.Quota != "" {
 						line += c.dim + " · " + st.Quota + c.reset
+					}
+					if st.Lacks { // why its quota goes unused
+						line += c.dim + " · no " + a.ag.Model + c.reset
 					}
 					if st.Active {
 						line += " " + c.green + "● in use" + c.reset

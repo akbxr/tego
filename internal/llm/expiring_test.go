@@ -83,7 +83,7 @@ func TestExpiringPicksQuotaLostSoonest(t *testing.T) {
 	if i != 1 || note != "" {
 		t.Fatalf("second pick: %d %q", i, note)
 	}
-	st := ep.Status()
+	st := ep.Status("")
 	if !st[1].Active || st[0].Quota != "79% of the week left, resets in 3d14h" {
 		t.Fatalf("status %+v", st)
 	}
@@ -184,6 +184,104 @@ func TestExpiringHonoursTierLimits(t *testing.T) {
 	opus.Model = "claude-opus-5-5"
 	if got := answer(t, ep.Pool, opus); got != "a" {
 		t.Fatalf("Opus prompt on %q, want a", got)
+	}
+}
+
+// Seven Antigravity accounts as one user had them, three with
+// gemini-4-neon. The prompt went to the account that loses the most of all
+// seven, which has no Neon; from its 404 on down the list, past one that
+// has to be verified, to the first with the model, the one with 14% of its
+// week left. It goes to the account that loses the most of those with the
+// model, and when that one is limited, to the next by the same measure.
+func TestExpiringPicksAmongTheAccountsWithTheModel(t *testing.T) {
+	acct := func(name string, neon bool) *fakeAccount {
+		if neon {
+			return &fakeAccount{name: name, vary: true, ids: []string{"hydrogen", "neon"}}
+		}
+		return &fakeAccount{name: name, vary: true, ids: []string{"hydrogen"}, lacks: "neon"}
+	}
+	akbar, tuan, akbar2, aziz := acct("akbar", false), acct("tuan", false), acct("akbar2", true), acct("aziz", false)
+	akbar5, x3, trx := acct("akbar5", true), acct("x3", false), acct("trx", true)
+	tuan.err = &APIError{Status: 403, Body: "Account verification required."}
+	ep := newExpiringPool(t, akbar, tuan, akbar2, aziz, akbar5, x3, trx)
+	week := func(name string, left, hours float64) {
+		ep.set(name, usageOf(ep.now, 1-left, time.Duration(hours*float64(time.Hour)), 0))
+	}
+	week("akbar", 0.687, 87.7)
+	week("tuan", 1, 158.9)
+	week("akbar2", 0.14, 76.6)
+	week("aziz", 1, 168)
+	week("akbar5", 0.477, 69.1)
+	week("x3", 1, 168)
+	week("trx", 0.997, 157.1)
+	var notes []string
+	ep.OnSwitch = func(s string) { notes = append(notes, s) }
+	of := func(model, session string) *Request { r := prompt(session); r.Model = model; return r }
+
+	if got := answer(t, ep.Pool, of("neon", "s1")); got != "akbar5" {
+		t.Fatalf("neon answered by %q, want akbar5", got)
+	}
+	if len(notes) != 1 || notes[0] != "fake: using akbar5, 48% of the week left, resets in 2d21h" {
+		t.Fatalf("notes %q", notes)
+	}
+	if akbar.calls+tuan.calls+aziz.calls+x3.calls != 0 {
+		t.Fatalf("accounts without the model were asked: %d %d %d %d", akbar.calls, tuan.calls, aziz.calls, x3.calls)
+	}
+	st := ep.Status("neon")
+	if !st[0].Lacks || st[4].Lacks || st[0].Quota != "69% of the week left, resets in 3d15h" {
+		t.Fatalf("status %+v", st)
+	}
+
+	// akbar5 is limited: trx is next (0.997 of a week in 157 hours), not
+	// akbar2 (0.14 in 77), which comes first in the list.
+	notes = nil
+	akbar5.err = &APIError{Status: 429, RetryAfter: time.Hour}
+	if got := answer(t, ep.Pool, of("neon", "s2")); got != "trx" {
+		t.Fatalf("after akbar5's limit answered by %q, want trx", got)
+	}
+	if len(notes) != 2 || !strings.HasPrefix(notes[0], "fake: akbar5 hit a limit") || notes[1] != "fake: switching to trx" {
+		t.Fatalf("notes %q", notes)
+	}
+	if akbar2.calls != 0 {
+		t.Fatalf("akbar2 asked %d times", akbar2.calls)
+	}
+
+	// A model every account has goes by all seven: akbar.
+	notes = nil
+	if got := answer(t, ep.Pool, of("hydrogen", "s3")); got != "akbar" {
+		t.Fatalf("hydrogen answered by %q, want akbar", got)
+	}
+	if len(notes) != 1 || notes[0] != "fake: using akbar, 69% of the week left, resets in 3d15h" {
+		t.Fatalf("notes %q", notes)
+	}
+}
+
+// Antigravity's groups of models have limits of their own: what Claude
+// used doesn't hold a Gemini prompt back, nor the other way round.
+func TestExpiringCountsTheModelsOwnGroup(t *testing.T) {
+	a, b := &fakeAccount{name: "a"}, &fakeAccount{name: "b"}
+	ep := newExpiringPool(t, a, b)
+	groups := func(geminiWeek, geminiFive, claudeWeek float64, resetsIn time.Duration) *UsageReport {
+		return &UsageReport{Limits: []UsageLimit{
+			{Label: "Gemini (Weekly)", Window: "7d", Tier: "Gemini", Used: geminiWeek, ResetsAt: ep.now.Add(resetsIn)},
+			{Label: "Gemini (5 Hour)", Window: "5h", Tier: "Gemini", Used: geminiFive, ResetsAt: ep.now.Add(3 * time.Hour)},
+			{Label: "Claude & GPT (shared) (Weekly)", Window: "7d", Tier: "Claude, GPT", Used: claudeWeek, ResetsAt: ep.now.Add(resetsIn)},
+		}}
+	}
+	ep.set("a", groups(0, 0, 1, 10*time.Hour))      // Claude's week used up, Gemini's untouched
+	ep.set("b", groups(0.5, 0.95, 0, 50*time.Hour)) // Gemini's 5 hours nearly used up, Claude's week untouched
+	for model, want := range map[string]string{"gemini-4-neon": "a", "claude-opus-5-5": "b", "gpt-oss-120b": "b"} {
+		r := prompt(model)
+		r.Model = model
+		if got := answer(t, ep.Pool, r); got != want {
+			t.Errorf("%s answered by %q, want %s", model, got, want)
+		}
+	}
+	if st := ep.Status("gemini-4-neon"); st[0].Quota != "100% of the week left, resets in 10h0m" || st[1].Quota != "50% of the week left, resets in 2d2h" {
+		t.Fatalf("status %+v", st)
+	}
+	if st := ep.Status("claude-opus-5-5"); st[0].Quota != "0% of the week left, resets in 10h0m" {
+		t.Fatalf("status %+v", st)
 	}
 }
 

@@ -21,9 +21,14 @@ type fakeAccount struct {
 	// lacks: a model it answers 404 for
 	lacks string
 	ids   []string // what ListModels gives
+	vary  bool     // its provider's accounts differ in their models
+	lists int      // ListModels calls
 }
 
+func (f *fakeAccount) ModelsVaryByAccount() bool { return f.vary }
+
 func (f *fakeAccount) ListModels(context.Context) ([]string, error) {
+	f.lists++
 	if f.ids == nil {
 		return nil, errors.New(f.name + " can't list")
 	}
@@ -93,7 +98,7 @@ func TestPoolFallbackSwitchesOnLimitAndRestsAccount(t *testing.T) {
 	if got := answer(t, p, prompt("s")); got != "b" || a.calls != 1 {
 		t.Fatalf("second prompt answered by %q (a called %d times)", got, a.calls)
 	}
-	if st := p.Status(); len(st) != 2 || st[0].Active || !st[1].Active {
+	if st := p.Status(""); len(st) != 2 || st[0].Active || !st[1].Active {
 		t.Fatalf("status %+v, want b active", st)
 	}
 	// Once b is limited, a is back from its rest and takes over.
@@ -194,7 +199,7 @@ func TestPoolRestsEndOnTheWallClock(t *testing.T) {
 	if got := answer(t, p, prompt("s")); got != "b" {
 		t.Fatalf("answered by %q", got)
 	}
-	if st := p.Status(); !st[0].CoolUntil.Equal(clock.t.Add(10 * time.Minute)) {
+	if st := p.Status(""); !st[0].CoolUntil.Equal(clock.t.Add(10 * time.Minute)) {
 		t.Fatalf("a rests until %v, want 10 minutes from %v", st[0].CoolUntil, clock.t)
 	}
 	clock.t = clock.t.Add(11 * time.Minute) // passed on the wall clock only
@@ -216,7 +221,7 @@ func TestPoolAllRestingTriesTheFirstBack(t *testing.T) {
 	if got := answer(t, p, prompt("s")); got != "b" || a.calls+c.calls != 0 {
 		t.Fatalf("answered by %q; a called %d, c %d times", got, a.calls, c.calls)
 	}
-	if st := p.Status(); !st[1].CoolUntil.IsZero() || st[1].Reason != "" {
+	if st := p.Status(""); !st[1].CoolUntil.IsZero() || st[1].Reason != "" {
 		t.Fatalf("b still rests after answering: %+v", st[1])
 	}
 }
@@ -290,7 +295,7 @@ func TestPoolFindsTheAccountWithTheModel(t *testing.T) {
 	if a.calls != 1 || b.calls != 1 || len(notes) != 1 {
 		t.Fatalf("asked again: a %d, b %d, notes %q", a.calls, b.calls, notes)
 	}
-	if st := p.Status(); st[0].CoolUntil != (time.Time{}) || st[1].CoolUntil != (time.Time{}) {
+	if st := p.Status(""); st[0].CoolUntil != (time.Time{}) || st[1].CoolUntil != (time.Time{}) {
 		t.Fatalf("a 404 rested an account: %+v", st)
 	}
 	other := prompt("s4")
@@ -309,6 +314,82 @@ func TestPoolFindsTheAccountWithTheModel(t *testing.T) {
 	// Asked again, as access may have come since.
 	if _, err := q.Stream(context.Background(), neon("s"), nil); err == nil || d.calls != 2 || e.calls != 2 {
 		t.Fatalf("again: err %v, calls %d %d", err, d.calls, e.calls)
+	}
+}
+
+// Where a provider's accounts differ in their models, the pool reads each
+// account's list before it chooses: a request starts on an account that
+// has the model, and none is asked only to answer 404.
+func TestPoolReadsWhichAccountsHaveTheModel(t *testing.T) {
+	a := &fakeAccount{name: "a", vary: true, lacks: "neon", ids: []string{"flash"}}
+	b := &fakeAccount{name: "b", vary: true, lacks: "neon"} // its list can't be read
+	c := &fakeAccount{name: "c", vary: true, ids: []string{"flash", "neon"}}
+	p := newPool(StrategyRoundRobin, a, b, c)
+	clock := &fakeClock{t: time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)}
+	p.now = clock.now
+	var notes []string
+	p.OnSwitch = func(s string) { notes = append(notes, s) }
+	of := func(model, session string) *Request { r := prompt(session); r.Model = model; return r }
+
+	// a's list is without it: passed over. b's is unknown: asked, and it
+	// says 404. c has it.
+	if got := answer(t, p, of("neon", "s1")); got != "c" {
+		t.Fatalf("answered by %q", got)
+	}
+	if a.calls != 0 || b.calls != 1 || len(notes) != 1 || notes[0] != "fake: neon isn't offered on b; using c" {
+		t.Fatalf("a asked %d times, b %d; notes %q", a.calls, b.calls, notes)
+	}
+	if st := p.Status("neon"); !st[0].Lacks || !st[1].Lacks || st[2].Lacks {
+		t.Fatalf("status for neon %+v", st)
+	}
+	if st := p.Status("flash"); st[0].Lacks || st[1].Lacks || st[2].Lacks {
+		t.Fatalf("status for flash %+v", st)
+	}
+	// The model every list has, and a name none has (a raw id), go by the
+	// rotation as before.
+	if got := answer(t, p, of("flash", "s2")); got != "a" {
+		t.Fatalf("flash answered by %q", got)
+	}
+	if got := answer(t, p, of("flash-raw-id", "s3")); got != "b" {
+		t.Fatalf("a name no list has answered by %q", got)
+	}
+
+	// The lists are kept an hour; one that failed is read again sooner.
+	if a.lists != 1 || b.lists != 1 || c.lists != 1 {
+		t.Fatalf("lists read %d %d %d times", a.lists, b.lists, c.lists)
+	}
+	clock.t = clock.t.Add(modelsRetry)
+	answer(t, p, of("flash", "s4"))
+	if a.lists != 1 || b.lists != 2 || c.lists != 1 {
+		t.Fatalf("after %s: lists read %d %d %d times", modelsRetry, a.lists, b.lists, c.lists)
+	}
+	clock.t = clock.t.Add(modelsFresh)
+	a.ids, a.lacks = []string{"flash", "neon"}, "" // its plan changed
+	answer(t, p, of("flash", "s5"))
+	if a.lists != 2 || c.lists != 2 {
+		t.Fatalf("after %s: lists read %d %d times", modelsFresh, a.lists, c.lists)
+	}
+	if st := p.Status("neon"); st[0].Lacks {
+		t.Fatalf("a has the model now: %+v", st[0])
+	}
+
+	// A provider whose accounts get the same models is not asked for lists.
+	d, e := &fakeAccount{name: "d", ids: []string{"flash"}}, &fakeAccount{name: "e", ids: []string{"flash", "neon"}}
+	answer(t, newPool(StrategyFallback, d, e), of("neon", "s"))
+	if d.lists != 0 || e.lists != 0 || d.calls != 1 {
+		t.Fatalf("lists read %d %d times, d asked %d times", d.lists, e.lists, d.calls)
+	}
+}
+
+// A note keeps the link an account has to be verified on whole.
+func TestLimitReasonKeepsALink(t *testing.T) {
+	link := "google-antigravity: HTTP 403: Account verification required. Visit https://accounts.google.com/v3/signin/continue?plt=" +
+		strings.Repeat("x", 150) + "&authuser to continue, then retry your request."
+	if got := limitReason(errors.New(link + "\nmore")); got != link {
+		t.Fatalf("reason %q", got)
+	}
+	if got := limitReason(errors.New(strings.Repeat("y", 300))); got != strings.Repeat("y", 100)+"…" {
+		t.Fatalf("a long reason without a link: %q", got)
 	}
 }
 
