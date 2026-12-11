@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math/big"
 	"net"
@@ -302,29 +303,124 @@ func (p *antigravityProvider) Stream(ctx context.Context, req *Request, onEvent 
 			emit(e)
 		}
 		h := p.header(ctx, token, t)
-		for i, ep := range tr.endpoints {
-			last := i == len(tr.endpoints)-1
+		var msg *Message
+		err = p.overEndpoints(ctx, tr.endpoints, func(ep string) (bool, error) {
+			msg = nil
 			resp, err := postJSON(ctx, p.name, ep+"/v1internal:streamGenerateContent?alt=sse", body, h)
 			if err != nil {
-				err = antigravityAPIError(err)
-				if !last && ctx.Err() == nil && antigravityFallback(err) {
-					continue
-				}
-				return nil, err
+				return false, err
 			}
-			msg, execID, err := parseAntigravityStream(ctx, p.name, resp.Body, track)
+			m, execID, err := parseAntigravityStream(ctx, p.name, resp.Body, track)
 			resp.Body.Close()
-			if err != nil {
-				if !last && !emitted && ctx.Err() == nil && antigravityFallback(err) {
-					continue
-				}
-				return msg, err
+			if msg = m; err != nil {
+				return emitted, err
 			}
 			p.remember(tr.state, ep, execID)
-			return msg, nil
-		}
-		return nil, errors.New("antigravity: no endpoints")
+			return false, nil
+		})
+		return msg, err
 	})
+}
+
+// agShut holds the endpoints that answered with a page of the proxy in
+// front of them instead of the API's answer, and until when that is
+// believed: they are passed over meanwhile. The sandbox host turns every
+// outside request away so since December 2026 ("ÜberProxy: Error 403").
+// Taken for the API's answer, that page hid what the first endpoint had
+// said (a quota's 429 with the time it resets, a timeout) behind a 403,
+// which a pool reads as the account's and rests it ten minutes for.
+var agShut = struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+const agShutFor = time.Hour
+
+// agOpen is endpoints without those shut; all of them when none is left.
+func agOpen(endpoints []string) []string {
+	agShut.mu.Lock()
+	defer agShut.mu.Unlock()
+	now := time.Now()
+	var open []string
+	for _, ep := range endpoints {
+		if !now.Before(agShut.until[ep]) {
+			open = append(open, ep)
+		}
+	}
+	if len(open) == 0 {
+		return endpoints
+	}
+	return open
+}
+
+func agShutEndpoint(ep string) {
+	agShut.mu.Lock()
+	agShut.until[ep] = time.Now().Add(agShutFor)
+	agShut.mu.Unlock()
+}
+
+var pageTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+// agPage reports a refusal that is not the API's: an HTML page, which the
+// API never answers with. (A page with a 5xx is a server failing, and is
+// retried as one.)
+func agPage(err error) (*APIError, bool) {
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status < 400 || ae.Status >= 500 || ae.Status == 408 || ae.Status == 429 || !strings.HasPrefix(ae.Body, "<") {
+		return nil, false
+	}
+	return ae, true
+}
+
+// agPageError says that ep answered with a page. It is no APIError: the
+// page says nothing of the account, so no pool rests one for it.
+func agPageError(provider, ep string, ae *APIError) error {
+	host := ep
+	if u, err := url.Parse(ep); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	what := fmt.Sprintf("HTTP %d", ae.Status)
+	if m := pageTitleRe.FindStringSubmatch(ae.Body); m != nil {
+		if title := strings.Join(strings.Fields(html.UnescapeString(m[1])), " "); title != "" {
+			what += fmt.Sprintf(", %q", title)
+		}
+	}
+	return fmt.Errorf("%s: %s answered with an error page (%s), not the API's answer", provider, host, what)
+}
+
+// overEndpoints runs try on the endpoints that aren't shut, in turn, until
+// one answers. A failure another endpoint may not share (antigravityFallback)
+// goes on to the next, unless try reports output already passed on. An
+// endpoint that answers with a page is shut, and its page never stands for
+// what an endpoint before it said.
+func (p *antigravityProvider) overEndpoints(ctx context.Context, endpoints []string, try func(ep string) (emitted bool, err error)) error {
+	endpoints = agOpen(endpoints)
+	var first error // what the first endpoint to fail said
+	for i, ep := range endpoints {
+		emitted, err := try(ep)
+		if err == nil {
+			return nil
+		}
+		err = antigravityAPIError(err)
+		last := i == len(endpoints)-1
+		if ae, ok := agPage(err); ok {
+			agShutEndpoint(ep)
+			switch {
+			case first != nil:
+				return first
+			case !last && ctx.Err() == nil:
+				continue
+			}
+			return agPageError(p.name, ep, ae)
+		}
+		if last || emitted || ctx.Err() != nil || !antigravityFallback(err) {
+			return err
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return errors.New("antigravity: no endpoints")
 }
 
 // antigravityFallback reports whether a failure before any output should
@@ -1205,11 +1301,21 @@ func (p *antigravityProvider) ListModels(ctx context.Context) ([]string, error) 
 	h.Set("Content-Type", "application/json")
 	h.Set("User-Agent", AntigravityUserAgent(ctx))
 	setHeaders(h, p.headers)
-	var lastErr error
-	for _, ep := range p.endpoints {
+	var firstErr error // the first endpoint's says why; a later one may only be shut
+	fail := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, ep := range agOpen(p.endpoints) {
 		resp, err := postJSON(ctx, p.name, ep+"/v1internal:fetchAvailableModels", []byte("{}"), h)
 		if err != nil {
-			lastErr = antigravityAPIError(err)
+			err = antigravityAPIError(err)
+			if ae, ok := agPage(err); ok {
+				agShutEndpoint(ep)
+				err = agPageError(p.name, ep, ae)
+			}
+			fail(err)
 			if ctx.Err() != nil {
 				break
 			}
@@ -1219,12 +1325,12 @@ func (p *antigravityProvider) ListModels(ctx context.Context) ([]string, error) 
 		err = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload)
 		resp.Body.Close()
 		if err != nil {
-			lastErr = fmt.Errorf("%s: bad fetchAvailableModels response: %w", p.name, err)
+			fail(fmt.Errorf("%s: bad fetchAvailableModels response: %w", p.name, err))
 			continue
 		}
 		return payload.ids(), nil
 	}
-	return nil, lastErr
+	return nil, firstErr
 }
 
 type agModelsPayload struct {

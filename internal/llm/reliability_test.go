@@ -108,8 +108,77 @@ func TestIdleStreamAfterOutputIsAnError(t *testing.T) {
 	}
 }
 
-// The wait for the headers is not the idle watch's (thinking models can
-// take long before them), and gaps shorter than the timeout pass.
+// A server that sends nothing, the headers included, is given up after the
+// idle timeout and asked once more: the same as one that goes silent
+// later. The wait was three minutes whatever the timeout said, which a
+// 640k-token prompt on Antigravity outlasted.
+func TestHeaderWaitGoesByTheIdleTimeout(t *testing.T) {
+	old := minHeaderWait
+	minHeaderWait = 50 * time.Millisecond
+	t.Cleanup(func() { minHeaderWait = old })
+	withIdleTimeout(t, 150*time.Millisecond)
+	waits := noRetryWait(t)
+	var hits atomic.Int32
+	answerFrom := int32(2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if hits.Add(1) < answerFrom {
+			select { // nothing, not even the headers
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		time.Sleep(80 * time.Millisecond) // slow to start, within the wait
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, oaHi)
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	p := &openaiProvider{name: "oa", base: srv.URL}
+
+	start := time.Now()
+	msg, err := p.Stream(context.Background(), prompt("s"), nil)
+	if err != nil || len(msg.Blocks) != 1 || msg.Blocks[0].Text != "hi" {
+		t.Fatalf("msg %+v, err %v", msg, err)
+	}
+	if hits.Load() != 2 || len(*waits) != 1 || time.Since(start) > 5*time.Second {
+		t.Fatalf("%d requests, %d retry waits, %s", hits.Load(), len(*waits), time.Since(start))
+	}
+
+	// It never answers: one more try, then the error says what happened.
+	hits.Store(0)
+	answerFrom = 100
+	_, err = p.Stream(context.Background(), prompt("s"), nil)
+	if !errors.Is(err, ErrStreamIdle) || !strings.Contains(err.Error(), "no answer from the server for 150ms") || hits.Load() != 1+maxIdleRetries {
+		t.Fatalf("err = %v after %d requests", err, hits.Load())
+	}
+
+	// The user's stop is not a server gone silent.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	if _, err = p.Stream(ctx, prompt("s"), nil); !errors.Is(err, context.Canceled) || errors.Is(err, ErrStreamIdle) {
+		t.Fatalf("err after a stop = %v", err)
+	}
+
+	// A short idle timeout doesn't shorten the wait below the least, and
+	// with the timeout off there is none.
+	minHeaderWait = 3 * time.Minute
+	if got := headerWait(); got != 3*time.Minute {
+		t.Fatalf("wait with a 150ms idle timeout: %s", got)
+	}
+	SetStreamIdleTimeout(10 * time.Minute)
+	if got := headerWait(); got != 10*time.Minute {
+		t.Fatalf("wait with a 10m idle timeout: %s", got)
+	}
+	SetStreamIdleTimeout(0)
+	if got := headerWait(); got != 0 {
+		t.Fatalf("wait with the idle timeout off: %s", got)
+	}
+}
+
+// A short idle timeout is not the wait for the headers (thinking models
+// can take long before them), and gaps shorter than the timeout pass.
 func TestIdleWatchStartsWithTheBody(t *testing.T) {
 	withIdleTimeout(t, 150*time.Millisecond)
 	noRetryWait(t)

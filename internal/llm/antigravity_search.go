@@ -80,23 +80,15 @@ func (p *antigravityProvider) WebSearch(ctx context.Context, model, query string
 			return err
 		}
 		h := p.header(ctx, token, t)
-		for i, ep := range tr.endpoints {
-			last := i == len(tr.endpoints)-1
+		return p.overEndpoints(ctx, tr.endpoints, func(ep string) (bool, error) {
 			resp, err := postJSON(ctx, p.name, ep+"/v1internal:streamGenerateContent?alt=sse", body, h)
-			if err == nil {
-				res, err = parseAntigravitySearch(ctx, p.name, resp.Body)
-				resp.Body.Close()
-			}
 			if err != nil {
-				err = antigravityAPIError(err)
-				if !last && ctx.Err() == nil && antigravityFallback(err) {
-					continue
-				}
-				return err
+				return false, err
 			}
-			return nil
-		}
-		return errors.New("antigravity: no endpoints")
+			res, err = parseAntigravitySearch(ctx, p.name, resp.Body)
+			resp.Body.Close()
+			return false, err
+		})
 	})
 	if err != nil {
 		return nil, err

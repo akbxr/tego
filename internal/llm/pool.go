@@ -222,12 +222,15 @@ func (p *Pool) order(req *Request, start int) []int {
 
 // limitReason is err's first line for a note, cut short unless it carries
 // a link: the page an account has to be verified on is no use in part.
+// The cut leaves room for when a quota resets ("Individual quota reached.
+// Please upgrade your subscription to increase your limits. Resets in
+// 51h8m57s.").
 func limitReason(err error) string {
 	s := firstLine(err.Error())
 	if strings.Contains(s, "https://") {
 		return truncate(s, 600)
 	}
-	return truncate(s, 100)
+	return truncate(s, 160)
 }
 
 func NewPool(name, strategy string, members []PoolMember) *Pool {

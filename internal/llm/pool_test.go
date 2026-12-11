@@ -388,7 +388,7 @@ func TestLimitReasonKeepsALink(t *testing.T) {
 	if got := limitReason(errors.New(link + "\nmore")); got != link {
 		t.Fatalf("reason %q", got)
 	}
-	if got := limitReason(errors.New(strings.Repeat("y", 300))); got != strings.Repeat("y", 100)+"…" {
+	if got := limitReason(errors.New(strings.Repeat("y", 300))); got != strings.Repeat("y", 160)+"…" {
 		t.Fatalf("a long reason without a link: %q", got)
 	}
 }

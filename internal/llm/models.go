@@ -15,6 +15,8 @@ type ModelLister interface {
 }
 
 func getJSON(ctx context.Context, provider, endpoint string, header http.Header, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, quickRequest)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err

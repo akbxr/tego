@@ -70,9 +70,10 @@ func keyHint(cfg ProviderConfig) string {
 }
 
 // httpClient is shared by all providers. There is no overall timeout because
-// streams can legitimately run for many minutes; connection setup, the wait
-// for response headers and (in post) silences within a response body are
-// bounded instead.
+// streams can legitimately run for many minutes; connection setup and (in
+// post) the wait for the response headers and silences within a response
+// body are bounded instead. The small requests bound themselves
+// (quickRequest).
 var httpClient = &http.Client{
 	Transport: &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -82,7 +83,6 @@ var httpClient = &http.Client{
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 3 * time.Minute,
 		ExpectContinueTimeout: time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConnsPerHost:   4,
@@ -178,10 +178,33 @@ func init() { streamIdle.Store(int64(defaultStreamIdle)) }
 
 // SetStreamIdleTimeout sets how long a response body may stay silent while
 // it is read before the request is abandoned; d <= 0 turns the watch off.
-// The wait for the headers is not counted: ResponseHeaderTimeout bounds it.
+// The wait for the headers before that goes by it too (headerWait).
 func SetStreamIdleTimeout(d time.Duration) { streamIdle.Store(int64(d)) }
 
 func streamIdleTimeout() time.Duration { return time.Duration(streamIdle.Load()) }
+
+// quickRequest bounds a small request for JSON (a model list, an account's
+// limits) as a whole.
+const quickRequest = 3 * time.Minute
+
+// minHeaderWait is the least a request waits for the response's headers,
+// however short the idle timeout is set (a var for tests).
+var minHeaderWait = 3 * time.Minute
+
+// headerWait is how long a request waits for the response's headers: as
+// long as a response may go silent once it is read, and never less than
+// minHeaderWait. Some backends send nothing, the headers included, until
+// the model has read the prompt and thought: Antigravity answered a
+// 640k-token prompt after two minutes, and the next one not within the
+// three that were allowed whatever the idle timeout said. 0: however long
+// (the idle timeout is off).
+func headerWait() time.Duration {
+	idle := streamIdleTimeout()
+	if idle <= 0 {
+		return 0
+	}
+	return max(idle, minHeaderWait)
+}
 
 // idleBody watches a response body: when a Read has waited idle for data,
 // it cancels the request (which ends the blocked Read on HTTP/1 and HTTP/2)
@@ -561,16 +584,28 @@ func postJSON(ctx context.Context, provider, endpoint string, body []byte, heade
 
 // post sends one request. The body of the response is watched for silence
 // (idleBody) once it is read; the wait for the headers before that is
-// ResponseHeaderTimeout's.
-func post(ctx context.Context, provider, endpoint string, body []byte, header http.Header) (*http.Response, error) {
-	ctx, cancel := context.WithCancel(ctx)
+// headerWait's, and ends in the same error, which is asked for once more.
+func post(parent context.Context, provider, endpoint string, body []byte, header http.Header) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(parent)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	req.Header = header
+	wait := headerWait()
+	var late *time.Timer
+	if wait > 0 {
+		late = time.AfterFunc(wait, cancel)
+	}
 	resp, err := httpClient.Do(req)
+	if late != nil && !late.Stop() && parent.Err() == nil { // the timer ran: given up on
+		cancel()
+		if err == nil {
+			resp.Body.Close()
+		}
+		return nil, &streamError{fmt.Errorf("%w: no answer from the server for %s", ErrStreamIdle, wait)}
+	}
 	if err != nil {
 		cancel()
 		return nil, err

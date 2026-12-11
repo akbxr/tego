@@ -54,6 +54,8 @@ func fetchUsage(ctx context.Context, kind, token, projectID string, profile bool
 }
 
 func usageRequest(ctx context.Context, method, url string, body io.Reader, h http.Header, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, quickRequest)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return err

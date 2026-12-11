@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -417,6 +418,89 @@ func TestAntigravityEndpointFallback(t *testing.T) {
 	labels := gotBody["request"].(map[string]any)["labels"].(map[string]any)
 	if labels["last_execution_id"] != "exec-1" || labels["last_step_index"] != "2" {
 		t.Errorf("labels = %v", labels)
+	}
+}
+
+// uberProxy403 is what the sandbox endpoint answers every outside request
+// with, cut as newAPIError cuts it.
+const uberProxy403 = "<!DOCTYPE html>\n<html lang=en>\n<head>\n  <meta charset=\"utf-8\">\n  <title>&Uuml;berProxy: Error 403</title>\n  <style>"
+
+// An endpoint that answers with a proxy's page is shut to this client. Its
+// page doesn't stand for what the first endpoint said: a used up quota
+// came out as "HTTP 403: <!DOCTYPE html>", which rested the account ten
+// minutes instead of until the quota resets. It is passed over afterwards.
+func TestAntigravityShutEndpointDoesNotHideTheAnswer(t *testing.T) {
+	t.Setenv("TEGO_ANTIGRAVITY_VERSION", "1.2.3")
+	noRetryWait(t)
+	t.Cleanup(func() { agShut.until = map[string]time.Time{} })
+	var hits []string
+	answer := `{"error":{"code":429,"message":"Individual quota reached. Resets in 51h8m57s.","status":"RESOURCE_EXHAUSTED",` +
+		`"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"184137s"}]}}`
+	status := http.StatusTooManyRequests
+	daily := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, "daily")
+		if status == http.StatusOK {
+			io.WriteString(w, agSSE(`{"response":{"responseId":"e","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))
+			return
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, answer)
+	}))
+	defer daily.Close()
+	sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, "sandbox")
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, uberProxy403)
+	}))
+	defer sandbox.Close()
+	p := newAntigravityProvider(AntigravityKind, "", "proj", nil, staticToken("tok"))
+	p.endpoints = []string{daily.URL, sandbox.URL}
+	req := &Request{Model: "gemini-4-neon", SessionID: "s", Messages: []Message{{Role: RoleUser, Blocks: []Block{{Type: BlockText, Text: "hi"}}}}}
+
+	_, err := p.Stream(context.Background(), req, nil)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 429 || ae.RetryAfter != 184137*time.Second || !strings.Contains(err.Error(), "Individual quota reached") {
+		t.Fatalf("err = %v", err)
+	}
+	if cooldown(err) != 6*time.Hour || fmt.Sprint(hits) != "[daily sandbox]" {
+		t.Fatalf("the account would rest %s; hits %v", cooldown(err), hits)
+	}
+
+	// The sandbox is not asked again: a server that fails is retried on the
+	// first endpoint alone, and its own error comes back.
+	hits, status, answer = nil, http.StatusServiceUnavailable, `{"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}`
+	if _, err = p.Stream(context.Background(), req, nil); !errors.As(err, &ae) || ae.Status != 503 || !strings.Contains(err.Error(), "overloaded (UNAVAILABLE)") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(hits) != 1+maxOverloadRetries || slices.Contains(hits, "sandbox") {
+		t.Fatalf("hits %v", hits)
+	}
+	hits, status = nil, http.StatusOK
+	if msg, err := p.Stream(context.Background(), req, nil); err != nil || msg.Blocks[0].Text != "ok" || fmt.Sprint(hits) != "[daily]" {
+		t.Fatalf("msg %+v, err %v, hits %v", msg, err, hits)
+	}
+	if ids, err := p.ListModels(context.Background()); err == nil || slices.Contains(hits, "sandbox") {
+		t.Fatalf("models %v, err %v, hits %v", ids, err, hits) // the test's daily has no model list
+	}
+
+	// With no other endpoint, the page is told as what it is, and is not
+	// the account's limit: a pool rests nobody for it.
+	agShut.until = map[string]time.Time{}
+	p.endpoints = []string{sandbox.URL}
+	_, err = p.Stream(context.Background(), req, nil)
+	want := AntigravityKind + ": " + strings.TrimPrefix(sandbox.URL, "http://") + ` answered with an error page (HTTP 403, "ÜberProxy: Error 403"), not the API's answer`
+	if err == nil || err.Error() != want || IsAccountLimit(err) || errors.As(err, &ae) {
+		t.Fatalf("err = %v\nwant  %s", err, want)
+	}
+
+	// A page with a 5xx is a server failing: retried, and no endpoint shut.
+	agShut.until = map[string]time.Time{}
+	if _, ok := agPage(&APIError{Status: 502, Body: "<html><title>502 Bad Gateway</title>"}); ok {
+		t.Fatal("a 502 page shuts the endpoint")
+	}
+	if _, ok := agPage(&APIError{Status: 403, Body: `{"error":{"code":403}}`}); ok {
+		t.Fatal("the API's own 403 shuts the endpoint")
 	}
 }
 
