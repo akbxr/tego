@@ -40,6 +40,7 @@ var usageKinds = map[string]string{
 	"anthropic":          "Anthropic",
 	"openai-codex":       "OpenAI Codex",
 	"google-antigravity": "Google Antigravity",
+	"github-copilot":     "GitHub Copilot",
 }
 
 // fetchUsage queries every subscription account in the store concurrently.

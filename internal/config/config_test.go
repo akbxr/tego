@@ -59,6 +59,10 @@ func TestContextWindowFor(t *testing.T) {
 		{"google-antigravity", "gemini-3.8-flash", 1_000_000},
 		{"google-antigravity", "claude-opus-4-6", 250_000},
 		{"google-antigravity", "gpt-oss-120b", 131_072},
+		// Copilot's own windows come from its model list; without it, small ones.
+		{"github-copilot", "gpt-4.1", 64_000},
+		{"github-copilot", "claude-opus-5.5", 128_000},
+		{"github-copilot", "gpt-6-luna", 128_000},
 	}
 	for _, tc := range cases {
 		if got := c.ContextWindowFor(tc.provider, tc.model); got != tc.want {
@@ -73,7 +77,7 @@ func TestContextWindowFor(t *testing.T) {
 
 func TestAntigravityProvider(t *testing.T) {
 	t.Setenv("TEGO_MODEL", "")
-	for _, k := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"} {
+	for _, k := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "COPILOT_GITHUB_TOKEN"} {
 		t.Setenv(k, "")
 	}
 	store, err := auth.Open(filepath.Join(t.TempDir(), "auth.json"))
@@ -107,6 +111,49 @@ func TestAntigravityProvider(t *testing.T) {
 	_, _, _ = store.Add("google-antigravity", auth.Credential{Type: "oauth", Access: "a", Refresh: "r"})
 	if _, err := c.NewProvider("google-antigravity", store); err == nil {
 		t.Fatal("NewProvider without a project should fail")
+	}
+}
+
+// github-copilot runs on a login, on a GitHub token stored as a key, or on
+// one in COPILOT_GITHUB_TOKEN; several logins make a pool.
+func TestCopilotProvider(t *testing.T) {
+	t.Setenv("TEGO_MODEL", "")
+	for _, k := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY", "COPILOT_GITHUB_TOKEN"} {
+		t.Setenv(k, "")
+	}
+	store, err := auth.Open(filepath.Join(t.TempDir(), "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{}
+	if c.Kind("github-copilot") != llm.CopilotKind || c.Available("github-copilot", store) {
+		t.Fatal("available without a login")
+	}
+	if _, err := c.NewProvider("github-copilot", store); err == nil || !strings.Contains(err.Error(), "tego login github-copilot") || !strings.Contains(err.Error(), "COPILOT_GITHUB_TOKEN") {
+		t.Fatalf("NewProvider without a login: %v", err)
+	}
+	t.Setenv("COPILOT_GITHUB_TOKEN", "github_pat_x")
+	if !c.Available("github-copilot", store) {
+		t.Fatal("not available with COPILOT_GITHUB_TOKEN")
+	}
+	t.Setenv("COPILOT_GITHUB_TOKEN", "")
+	_, _, _ = store.Add("github-copilot", auth.Credential{Type: "api_key", Key: "github_pat_x"})
+	if p, err := c.NewProvider("github-copilot", store); err != nil || p.Name() != "github-copilot" {
+		t.Fatalf("NewProvider with a stored token = %v, %v", p, err)
+	}
+	_ = store.Delete("github-copilot")
+	_, _, _ = store.Add("github-copilot", auth.Credential{Type: "oauth", Access: "gho_a", Email: "octo", Endpoint: "https://api.individual.githubcopilot.com"})
+	if m, err := c.DefaultModel(store); err != nil || m != "github-copilot/gpt-4.1" {
+		t.Fatalf("DefaultModel = %q, %v", m, err)
+	}
+	p, err := c.NewProvider("github-copilot", store)
+	if _, pool := p.(*llm.Pool); err != nil || pool {
+		t.Fatalf("NewProvider = %T, %v", p, err)
+	}
+	_, _, _ = store.Add("github-copilot", auth.Credential{Type: "oauth", Access: "gho_b", Email: "hubot", Endpoint: "https://api.business.githubcopilot.com"})
+	p, err = c.NewProvider("github-copilot", store)
+	if pool, ok := p.(*llm.Pool); err != nil || !ok || len(pool.Status("")) != 2 || pool.Status("")[1].Label != "hubot" {
+		t.Fatalf("NewProvider with two logins = %T, %v", p, err)
 	}
 }
 

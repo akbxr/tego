@@ -48,7 +48,7 @@ func (a *app) resolveModel(spec string) (agent.SmallModel, error) {
 	if err != nil {
 		return agent.SmallModel{}, err
 	}
-	return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.cfg.ContextWindowFor(prov, model)}, nil
+	return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.windowOf(p, prov, model)}, nil
 }
 
 // listAgentDefs shows the defined agents (/agents before any task ran).

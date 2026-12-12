@@ -1,6 +1,6 @@
 // Package auth persists provider credentials and implements subscription
 // OAuth logins (Claude Pro/Max, ChatGPT Plus/Pro via Codex, Google
-// Antigravity).
+// Antigravity, GitHub Copilot).
 package auth
 
 import (
@@ -31,8 +31,12 @@ type Credential struct {
 	Key     string `json:"key,omitempty"`
 	// ProjectID is the Cloud Code Assist project (google-antigravity).
 	ProjectID string `json:"project_id,omitempty"`
+	// Endpoint is the API host of the account's plan (github-copilot), as
+	// GitHub reported it at login.
+	Endpoint string `json:"endpoint,omitempty"`
 	// Email identifies the account (shown in /logout, the status line, and
-	// used to recognise a re-login of the same account).
+	// used to recognise a re-login of the same account). For github-copilot
+	// it is the GitHub login.
 	Email string `json:"email,omitempty"`
 	// AccountID is the provider's account uuid (Anthropic), sent in
 	// request metadata as Claude Code does.

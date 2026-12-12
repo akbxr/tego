@@ -78,6 +78,7 @@ var Presets = map[string]llm.ProviderConfig{
 	"openai":             {Kind: "openai", KeyEnv: "OPENAI_API_KEY"},
 	"openai-codex":       {Kind: "openai-codex"},
 	"google-antigravity": {Kind: "google-antigravity"},
+	"github-copilot":     {Kind: "github-copilot", KeyEnv: "COPILOT_GITHUB_TOKEN"},
 	"openrouter":         {Kind: "openai", BaseURL: "https://openrouter.ai/api/v1", KeyEnv: "OPENROUTER_API_KEY"},
 	"groq":               {Kind: "openai", BaseURL: "https://api.groq.com/openai/v1", KeyEnv: "GROQ_API_KEY"},
 	"deepseek":           {Kind: "openai", BaseURL: "https://api.deepseek.com/v1", KeyEnv: "DEEPSEEK_API_KEY"},
@@ -90,7 +91,7 @@ var Presets = map[string]llm.ProviderConfig{
 }
 
 // OAuthProviders support `tego login <name>` with a subscription.
-var OAuthProviders = []string{"anthropic", "openai-codex", "google-antigravity"}
+var OAuthProviders = []string{"anthropic", "openai-codex", "google-antigravity", "github-copilot"}
 
 // Default model per provider when only the provider is known.
 var defaultModels = map[string]string{
@@ -98,6 +99,7 @@ var defaultModels = map[string]string{
 	"openai":             "gpt-5",
 	"openai-codex":       "gpt-5.6",
 	"google-antigravity": "gemini-3.8-flash",
+	"github-copilot":     "gpt-4.1", // the model every plan includes; /model lists the plan's others
 	"openrouter":         "anthropic/claude-sonnet-4.5",
 	"deepseek":           "deepseek-chat",
 	"gemini":             "gemini-2.5-pro",
@@ -442,7 +444,8 @@ func (c *Config) providerConfig(name string) (llm.ProviderConfig, bool) {
 }
 
 // Kind returns the provider's wire kind ("anthropic", "openai",
-// "openai-codex", "google-antigravity"), or "" for unknown providers.
+// "openai-codex", "google-antigravity", "github-copilot"), or "" for
+// unknown providers.
 func (c *Config) Kind(name string) string {
 	if pc, ok := c.providerConfig(name); ok {
 		return pc.Kind
@@ -527,7 +530,7 @@ func (c *Config) DefaultModel(store *auth.Store) (string, error) {
 	if m := os.Getenv("TEGO_MODEL"); m != "" {
 		return m, nil
 	}
-	for _, p := range []string{"anthropic", "openai-codex", "google-antigravity", "openai", "openrouter", "gemini", "deepseek"} {
+	for _, p := range []string{"anthropic", "openai-codex", "google-antigravity", "github-copilot", "openai", "openrouter", "gemini", "deepseek"} {
 		if c.Available(p, store) {
 			return p + "/" + defaultModels[p], nil
 		}
@@ -535,6 +538,7 @@ func (c *Config) DefaultModel(store *auth.Store) (string, error) {
 	return "", errors.New("no model configured and no credentials found.\n" +
 		"  Log in:     tego login anthropic   (Claude Pro/Max)  |  tego login openai-codex  (ChatGPT)\n" +
 		"              tego login google-antigravity  (Gemini / Claude via a Google account)\n" +
+		"              tego login github-copilot      (GitHub Copilot)\n" +
 		"  Or set e.g. ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY,\n" +
 		"  or pick a model:  tego -m ollama/qwen3-coder")
 }
@@ -625,6 +629,9 @@ func (c *Config) accountProvider(pc llm.ProviderConfig, name string, cred *auth.
 		case "oauth":
 			pc.OAuth = store.TokenSource(name, cred.ID)
 			pc.ProjectID = cred.ProjectID
+			if pc.Kind == llm.CopilotKind && pc.BaseURL == "" {
+				pc.BaseURL = cred.Endpoint // the API host of the account's plan
+			}
 			if pc.Kind == "anthropic" {
 				pc.DeviceID = DeviceID(c.Dir)
 				if limits := c.Limits(); limits != nil {
@@ -689,6 +696,13 @@ func (c *Config) ContextWindowFor(provider, model string) int {
 	}
 	m := strings.ToLower(model)
 	switch {
+	case provider == "github-copilot":
+		// Copilot's windows are its own and come from its model list
+		// (llm.ContextWindow); this is for when that could not be read.
+		if strings.HasPrefix(m, "gpt-4") || strings.HasPrefix(m, "gpt-3") {
+			return 64_000
+		}
+		return 128_000
 	case provider == "google-antigravity" && strings.HasPrefix(m, "claude"):
 		return 250_000 // Claude served through Antigravity
 	case provider == "google-antigravity" && strings.HasPrefix(m, "gpt-oss"):

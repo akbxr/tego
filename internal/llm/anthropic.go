@@ -31,6 +31,9 @@ type anthropicProvider struct {
 	oauth           TokenSource
 	deviceID        string
 	onLimits        func([]UsageLimit) // ProviderConfig.OnLimits
+	// plain: the Messages API of someone else (GitHub Copilot's). Bodies
+	// leave out what only Anthropic's own API is known to take.
+	plain bool
 
 	mu          sync.Mutex
 	ccVersion   string // version adopted after a claude_code_version_too_old rejection
@@ -581,7 +584,7 @@ func (p *anthropicProvider) buildBodySpeed(req *Request, version string, t *ccTu
 		}
 		r.Stream, r.MaxTokens = false, 0
 	}
-	if r.Thinking != nil && anthropicBindsThinking(req.Model) {
+	if r.Thinking != nil && anthropicBindsThinking(req.Model) && !p.plain {
 		r.Thinking.BlockBinding = dropMismatchedThinking
 	}
 	var edits []aContextEdit
@@ -624,7 +627,7 @@ func (p *anthropicProvider) anthropicTools(req *Request, oauth bool, cc *aCacheC
 		if len(schema) == 0 {
 			schema = emptyObjectSchema
 		}
-		at := aTool{Name: wireToolName(t.Name, oauth), Description: t.Description, InputSchema: schema, EagerInput: eagerInputTools[t.Name]}
+		at := aTool{Name: wireToolName(t.Name, oauth), Description: t.Description, InputSchema: schema, EagerInput: eagerInputTools[t.Name] && !p.plain}
 		if t.Deferred && canDefer {
 			at.DeferLoading = true
 			deferred[at.Name] = true
@@ -674,7 +677,7 @@ func anthropicMessages(msgs []Message, oauth bool, cc *aCacheControl, deferred m
 				}
 				if b.Redacted != "" {
 					content = append(content, aContent{Type: "redacted_thinking", Data: b.Redacted})
-				} else if b.Signature != "" && m.Provider != AntigravityKind {
+				} else if b.Signature != "" && m.Provider != AntigravityKind && m.Provider != CopilotKind {
 					text := b.Text
 					content = append(content, aContent{Type: "thinking", Thinking: &text, Signature: b.Signature})
 				}

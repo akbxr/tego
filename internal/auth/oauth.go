@@ -119,7 +119,13 @@ const tokenRequestTimeout = 15 * time.Second
 // code arrives either through a local callback server or pasted into in
 // (redirect URL, `code#state`, or bare code), whichever comes first. A read
 // on in may remain pending after Login returns if the callback won.
+//
+// "github-copilot" logs in with GitHub's device flow instead: a code the
+// user enters on github.com, and nothing to paste.
 func Login(ctx context.Context, s *Store, provider string, in io.Reader, out io.Writer) error {
+	if provider == CopilotProvider {
+		return loginCopilot(ctx, s, out)
+	}
 	cfg, ok := oauthConfigs[provider]
 	if !ok {
 		return fmt.Errorf("auth: provider %q does not support OAuth login", provider)
@@ -342,7 +348,8 @@ func parsePasted(s string) (code, state string) {
 	return s, ""
 }
 
-func openBrowser(u string) {
+// openBrowser shows u in the user's browser (a variable for tests).
+var openBrowser = func(u string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":

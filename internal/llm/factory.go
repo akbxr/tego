@@ -20,7 +20,7 @@ import (
 )
 
 // New builds a Provider for cfg.Kind ("anthropic", "openai", "openai-codex",
-// "google-antigravity").
+// "google-antigravity", "github-copilot").
 // The API key is cfg.APIKey, else the value of the cfg.KeyEnv environment
 // variable. OAuth-backed configs (cfg.OAuth != nil) do not need a key.
 func New(cfg ProviderConfig) (Provider, error) {
@@ -57,6 +57,11 @@ func New(cfg ProviderConfig) (Provider, error) {
 			return nil, fmt.Errorf("provider %s: google-antigravity requires `tego login google-antigravity`", name)
 		}
 		return newAntigravityProvider(name, base, cfg.ProjectID, cfg.Headers, cfg.OAuth), nil
+	case CopilotKind:
+		if key == "" && cfg.OAuth == nil {
+			return nil, fmt.Errorf("provider %s: github-copilot requires `tego login %s` (or a GitHub token in %s)", name, name, keyHint(cfg))
+		}
+		return newCopilotProvider(name, base, key, cfg.Headers, cfg.OAuth), nil
 	default:
 		return nil, fmt.Errorf("provider %s: unknown kind %q", name, cfg.Kind)
 	}

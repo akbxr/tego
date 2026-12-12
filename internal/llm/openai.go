@@ -236,20 +236,27 @@ func openaiEffort(model, level string) string {
 }
 
 func openaiBody(req *Request, openRouter bool) ([]byte, error) {
+	effort := ""
+	if openaiReasoningModel(req.Model) {
+		effort = openaiEffort(req.Model, req.Thinking)
+	}
+	return openaiBodyEffort(req, openRouter, effort)
+}
+
+// openaiBodyEffort is openaiBody at the reasoning effort given ("": none).
+func openaiBodyEffort(req *Request, openRouter bool, effort string) ([]byte, error) {
 	r := oaRequest{
 		Model:               req.Model,
 		Stream:              true,
 		StreamOptions:       map[string]bool{"include_usage": true},
 		MaxCompletionTokens: req.MaxTokens,
+		ReasoningEffort:     effort,
 	}
 	if openRouter {
 		r.CacheControl = openRouterCache(req.Model, req.LongCache)
 		if len(req.SessionID) <= 256 {
 			r.SessionID = req.SessionID // sticky routing: the cache stays on one provider
 		}
-	}
-	if openaiReasoningModel(req.Model) {
-		r.ReasoningEffort = openaiEffort(req.Model, req.Thinking)
 	}
 	if req.System != "" {
 		r.Messages = append(r.Messages, oaMessage{Role: "system", Content: req.System})

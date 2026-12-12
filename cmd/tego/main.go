@@ -46,6 +46,7 @@ func init() {
 		version = buildVersion()
 	}
 	mcp.ClientVersion = version
+	llm.ClientVersion = version
 }
 
 func buildVersion() string {
@@ -790,7 +791,7 @@ func (a *app) setModel(spec string) error {
 		pool.OnSwitch = a.ui.OnInfo // account switches show up in the transcript
 	}
 	a.ag.Provider, a.ag.ProviderName, a.ag.Model = p, prov, model
-	a.ag.ContextWindow = a.cfg.ContextWindowFor(prov, model)
+	a.ag.ContextWindow = a.windowOf(p, prov, model)
 	a.ext.SetModel(a.extModel()) // nil before the extensions start
 	return nil
 }
@@ -945,6 +946,7 @@ func cmdLogin(cfg *config.Config, store *auth.Store, args []string) error {
 		fmt.Println("  tego login anthropic            Claude Pro/Max")
 		fmt.Println("  tego login openai-codex         ChatGPT Plus/Pro (Codex)")
 		fmt.Println("  tego login google-antigravity   Google Antigravity (Gemini / Claude via Google account)")
+		fmt.Println("  tego login github-copilot       GitHub Copilot (a code to enter on github.com; --key stores a GitHub token instead)")
 		fmt.Println("Store an API key:")
 		fmt.Printf("  tego login <%s>\n", strings.Join(cfg.ProviderNames(), "|"))
 		return nil

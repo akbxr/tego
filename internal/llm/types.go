@@ -179,7 +179,7 @@ func EffectiveThinking(p Provider, model, level string) string {
 	if pool, ok := p.(*Pool); ok && len(pool.members) > 0 {
 		p = pool.members[0].Provider
 	}
-	switch p.(type) {
+	switch p := p.(type) {
 	case *anthropicProvider:
 		if anthropicLegacyThinking(model) {
 			return ThinkingHigh
@@ -194,8 +194,29 @@ func EffectiveThinking(p Provider, model, level string) string {
 			return ThinkingXHigh
 		}
 		return ThinkingHigh
+	case *copilotProvider:
+		if e, ok := p.known(model).effort(level); ok {
+			return e
+		}
 	}
 	return ""
+}
+
+// ModelWindows is implemented by providers that know how much a model
+// reads on the account in use, where that differs from the model's own
+// window (GitHub Copilot).
+type ModelWindows interface {
+	// ContextWindow is the most tokens a prompt to model may have, 0 when
+	// unknown. It may ask the provider, within a few seconds.
+	ContextWindow(ctx context.Context, model string) int
+}
+
+// ContextWindow is the window p reports for model, 0 when it reports none.
+func ContextWindow(ctx context.Context, p Provider, model string) int {
+	if w, ok := p.(ModelWindows); ok {
+		return w.ContextWindow(ctx, model)
+	}
+	return 0
 }
 
 // clampThinking returns level, or the highest of the levels a model
@@ -432,7 +453,7 @@ type AccountIDSource interface {
 // ProviderConfig describes one configured provider instance.
 type ProviderConfig struct {
 	Name    string            `json:"-"`
-	Kind    string            `json:"kind"` // "anthropic" | "openai" | "openai-codex" | "google-antigravity"
+	Kind    string            `json:"kind"` // "anthropic" | "openai" | "openai-codex" | "google-antigravity" | "github-copilot"
 	BaseURL string            `json:"base_url,omitempty"`
 	APIKey  string            `json:"api_key,omitempty"`
 	KeyEnv  string            `json:"api_key_env,omitempty"`

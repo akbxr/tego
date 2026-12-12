@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,21 @@ func (a *app) providerFor(prov string) (llm.Provider, error) {
 	return p, nil
 }
 
+// windowOf is how much model reads on provider p: what the provider says
+// for the account in use (GitHub Copilot's windows are its own, and its
+// model list is read once for them), else the config's window or the guess
+// by the model's name.
+func (a *app) windowOf(p llm.Provider, prov, model string) int {
+	if a.cfg.ContextWindow <= 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if w := llm.ContextWindow(ctx, p, model); w > 0 {
+			return w
+		}
+	}
+	return a.cfg.ContextWindowFor(prov, model)
+}
+
 // small is the session's cheaper model (config small_model, default per
 // provider); ok is false when there is none or it is the session's model.
 // Called from the agent's goroutine too (task), so it only reads.
@@ -64,7 +80,7 @@ func (a *app) small() (agent.SmallModel, bool) {
 	if err != nil {
 		return agent.SmallModel{}, false
 	}
-	return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.cfg.ContextWindowFor(prov, model)}, true
+	return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.windowOf(p, prov, model)}, true
 }
 
 // subModelCache keeps the list of subagentModels for a while: the task
@@ -137,7 +153,7 @@ func (a *app) listSubagentModels() []agent.SubagentModel {
 				if err != nil {
 					return agent.SmallModel{}, err
 				}
-				return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.cfg.ContextWindowFor(prov, model)}, nil
+				return agent.SmallModel{Provider: p, ProviderName: prov, Model: model, Window: a.windowOf(p, prov, model)}, nil
 			},
 		})
 	}

@@ -29,8 +29,9 @@ type UsageReport struct {
 }
 
 // FetchUsage queries a subscription's usage endpoint. kind is the provider
-// kind ("anthropic", "openai-codex", "google-antigravity"); token is a
-// valid OAuth access token; projectID is the Antigravity project.
+// kind ("anthropic", "openai-codex", "google-antigravity",
+// "github-copilot"); token is a valid OAuth access token; projectID is the
+// Antigravity project.
 func FetchUsage(ctx context.Context, kind, token, projectID string) (*UsageReport, error) {
 	return fetchUsage(ctx, kind, token, projectID, true)
 }
@@ -49,6 +50,8 @@ func fetchUsage(ctx context.Context, kind, token, projectID string, profile bool
 		return codexUsage(ctx, token)
 	case "google-antigravity":
 		return antigravityUsage(ctx, token, projectID)
+	case CopilotKind:
+		return copilotUsage(ctx, token)
 	}
 	return nil, fmt.Errorf("usage is not available for %s", kind)
 }

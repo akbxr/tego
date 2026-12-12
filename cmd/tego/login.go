@@ -31,12 +31,15 @@ var oauthLabels = map[string]string{
 	"anthropic":          "Claude Pro/Max · browser login",
 	"openai-codex":       "ChatGPT Plus/Pro (Codex) · browser login",
 	"google-antigravity": "Google account: Gemini & Claude · browser login",
+	"github-copilot":     "GitHub Copilot · a code to enter on github.com",
 }
 
 // loginCommand handles /login [provider | redirect-URL | cancel].
 func (a *app) loginCommand(args string) {
 	if p := a.login; p != nil {
 		switch {
+		case args == "" && p.provider == auth.CopilotProvider:
+			a.ui.Dim("login to %s in progress: enter the code on the GitHub page (/login cancel to stop)", p.provider)
 		case args == "":
 			a.ui.Dim("login to %s in progress: finish it in the browser, or paste the redirect URL with /login <url> (/login cancel to stop)", p.provider)
 		case args == "cancel":

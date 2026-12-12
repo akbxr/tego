@@ -279,6 +279,28 @@ func (p *Pool) TakesAudio(model string) bool {
 	return len(p.members) > 0 && TakesAudio(p.members[0].Provider, model)
 }
 
+// ContextWindow is the smallest window an account reports for model: a
+// request may go to any of them. 0 when none reports one.
+func (p *Pool) ContextWindow(ctx context.Context, model string) int {
+	windows := make([]int, len(p.members))
+	var wg sync.WaitGroup
+	for i, m := range p.members {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			windows[i] = ContextWindow(ctx, m.Provider, model)
+		}()
+	}
+	wg.Wait()
+	least := 0
+	for _, w := range windows {
+		if w > 0 && (least == 0 || w < least) {
+			least = w
+		}
+	}
+	return least
+}
+
 type failFastKey struct{}
 
 // failFastLimits reports whether rate-limit errors should be returned

@@ -216,10 +216,17 @@ type cxRequest struct {
 }
 
 func codexBody(req *Request) ([]byte, error) {
+	return responsesBody(req, openaiEffort(req.Model, req.Thinking), "")
+}
+
+// responsesBody encodes req for a Responses API at the reasoning effort
+// given ("": none). own names the provider whose encrypted reasoning is
+// replayed ("": anyone's): a backend reads only what it wrote.
+func responsesBody(req *Request, effort, own string) ([]byte, error) {
 	r := cxRequest{
 		Model:          req.Model,
 		Instructions:   req.System,
-		Input:          codexInput(req.Messages),
+		Input:          responsesInput(req.Messages, own),
 		Stream:         true,
 		Include:        []string{"reasoning.encrypted_content"},
 		PromptCacheKey: req.SessionID,
@@ -227,8 +234,8 @@ func codexBody(req *Request) ([]byte, error) {
 	if r.Input == nil {
 		r.Input = []any{}
 	}
-	if eff := openaiEffort(req.Model, req.Thinking); eff != "" {
-		r.Reasoning = &cxReasoning{Effort: eff, Summary: "auto"}
+	if effort != "" {
+		r.Reasoning = &cxReasoning{Effort: effort, Summary: "auto"}
 	}
 	if len(req.Tools) > 0 {
 		parallel := true
@@ -253,7 +260,10 @@ func codexBody(req *Request) ([]byte, error) {
 
 // codexInput converts history to Responses input items. Thinking blocks are
 // replayed only when they carry Codex encrypted reasoning.
-func codexInput(msgs []Message) []any {
+func codexInput(msgs []Message) []any { return responsesInput(msgs, "") }
+
+// responsesInput is codexInput for the provider own (see responsesBody).
+func responsesInput(msgs []Message, own string) []any {
 	var items []any
 	for i := range msgs {
 		m := &msgs[i]
@@ -280,7 +290,7 @@ func codexInput(msgs []Message) []any {
 					parts = append(parts, codexImage(b))
 				}
 			case BlockThinking:
-				if m.Role != RoleAssistant || b.Encrypted == "" {
+				if m.Role != RoleAssistant || b.Encrypted == "" || own != "" && m.Provider != "" && m.Provider != own {
 					continue
 				}
 				flush()
