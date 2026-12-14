@@ -33,6 +33,14 @@ const (
 	maxInput    = 64 << 20   // refuse to read larger files
 	maxPixels   = 50_000_000 // refuse to decode larger images (~200 MB RGBA)
 	jpegQuality = 85
+
+	// A PNG of a render or a photo is ten times its JPEG: the session file
+	// keeps it and every request uploads it again. One of slimFrom bytes or
+	// more goes as a JPEG of slimQuality when that is at most half of it
+	// (a screenshot of text or a diagram is not, and stays a PNG) and it has
+	// no transparency, which a JPEG cannot keep.
+	slimFrom    = 256 << 10
+	slimQuality = 90
 )
 
 // Info describes an image as it will be sent. Bytes is the size of the
@@ -142,6 +150,9 @@ func FromBytes(data []byte, source string) (llm.Block, Info, error) {
 		return block(data, mt), info, nil
 	}
 	if max(w, h) <= MaxLongEdge && len(data) <= softBytes {
+		if small, ok := slimPNG(data, mt); ok {
+			return finish(small, "image/jpeg", info)
+		}
 		return block(data, mt), info, nil
 	}
 	if w*h > maxPixels {
@@ -172,6 +183,9 @@ func reencode(data []byte, mt, source string, info Info) (llm.Block, Info, error
 			return llm.Block{}, Info{}, fmt.Errorf("%s: encode png: %v", source, err)
 		}
 		if buf.Len() <= softBytes {
+			if small, ok := slimJPEG(img, buf.Len()); ok {
+				return finish(small, "image/jpeg", info)
+			}
 			return finish(buf.Bytes(), "image/png", info)
 		}
 		buf.Reset()
@@ -184,6 +198,60 @@ func reencode(data []byte, mt, source string, info Info) (llm.Block, Info, error
 	}
 	return finish(buf.Bytes(), "image/jpeg", info)
 }
+
+// slimPNG is the PNG data as a JPEG, when that is worth it (see slimFrom).
+func slimPNG(data []byte, mt string) ([]byte, bool) {
+	if mt != "image/png" || len(data) < slimFrom {
+		return nil, false
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, false
+	}
+	return slimJPEG(img, len(data))
+}
+
+// slimJPEG is img, a PNG of size bytes, as a JPEG at most half of that.
+func slimJPEG(img image.Image, size int) ([]byte, bool) {
+	if size < slimFrom {
+		return nil, false
+	}
+	if o, ok := img.(interface{ Opaque() bool }); !ok || !o.Opaque() {
+		return nil, false
+	}
+	// Opaque, its pixels are the same as an RGBA image's, which the encoder
+	// reads several times faster.
+	if n, ok := img.(*image.NRGBA); ok {
+		img = &image.RGBA{Pix: n.Pix, Stride: n.Stride, Rect: n.Rect}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: slimQuality}); err != nil || buf.Len()*2 > size {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+// Slim is base64 image data as a smaller image of another type: a large
+// PNG as a JPEG, as FromBytes sends one. ok is false when the data is best
+// left as it is.
+func Slim(data string) (mediaType, slim string, ok bool) {
+	if len(data) < slimFrom || !Slimmable(data) {
+		return "", "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return "", "", false
+	}
+	small, ok := slimPNG(raw, MediaType(raw))
+	if !ok {
+		return "", "", false
+	}
+	return "image/jpeg", base64.StdEncoding.EncodeToString(small), true
+}
+
+// Slimmable reports whether base64 data that starts with head may be an
+// image Slim makes smaller: a PNG, by its first bytes.
+func Slimmable(head string) bool { return strings.HasPrefix(head, "iVBORw0KGgo") }
 
 func finish(data []byte, mt string, info Info) (llm.Block, Info, error) {
 	info.Bytes, info.MediaType = len(data), mt

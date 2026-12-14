@@ -359,6 +359,10 @@ func readSummary(path string) (summary, error) {
 			if e.SHA != "" {
 				blobs[e.SHA] = true
 			}
+		case "alias": // Slim writes one beside the blob that holds the data
+			if e.SHA != "" && e.To != "" {
+				blobs[e.SHA] = true
+			}
 		case "title":
 			title = e.Title
 		case "leaf":

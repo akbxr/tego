@@ -20,6 +20,10 @@ const resumedNote = "<system-reminder>The agent that started you resumed you wit
 // endedMax is how many ended subagents a session keeps to resume.
 const endedMax = 8
 
+// ResumableSubagents is how many ended subagents a session takes back
+// from its file: the records of older ones are never read again.
+const ResumableSubagents = endedMax
+
 // endedSub is a subagent that ended, kept with its context so a later task
 // can resume it ("resume" on a task) instead of starting over: one stopped at
 // its turn limit or by the watchdog, interrupted, or done and asked for more.

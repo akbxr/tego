@@ -392,6 +392,7 @@ func (s *acpServer) open(cwd string, servers []acp.MCPServer, id string) (*acpSe
 		if err != nil {
 			return nil, &acp.Error{Code: acp.CodeNotFound, Message: err.Error()}
 		}
+		slimOnOpen(cfg, path, func(string, ...any) {})
 		f, msgs, err := session.Open(path)
 		if err != nil {
 			return nil, err

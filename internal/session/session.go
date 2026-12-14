@@ -14,6 +14,12 @@
 //	{"type":"media_ref","name":"image","media_type":"image/png","data":"sha256:<hex>"}
 //
 // Files without blobs hold the data inline and read as before.
+//
+// Slim (slim.go) rewrites a file without what nothing reads any more, and
+// with its large PNGs as JPEGs. A reference keeps the sha it had, and an
+// alias entry says which blob holds the data now, and as what:
+//
+//	{"type":"alias","sha":"<sha of the PNG>","to":"<sha of the JPEG>","media_type":"image/jpeg"}
 package session
 
 import (
@@ -39,7 +45,7 @@ import (
 )
 
 type entry struct {
-	Type    string `json:"type"` // header | message | compaction | title | goal | agent | leaf | blob | subagent
+	Type    string `json:"type"` // header | message | compaction | title | goal | agent | leaf | blob | alias | subagent
 	ID      string `json:"id,omitempty"`
 	Parent  string `json:"parent,omitempty"`
 	Time    int64  `json:"ts,omitempty"`
@@ -59,6 +65,9 @@ type entry struct {
 	// blob: a media block's Data, referenced by its sha256
 	SHA  string `json:"sha,omitempty"`
 	Data string `json:"data,omitempty"`
+	// alias: what refers to SHA gets blob To, of type MediaType
+	To        string `json:"to,omitempty"`
+	MediaType string `json:"media_type,omitempty"`
 	// subagent (subagents.go): Parent is the node it ended after
 	Key   string          `json:"key,omitempty"`
 	Prev  string          `json:"prev,omitempty"`
@@ -82,6 +91,11 @@ const (
 type blobLoc struct {
 	off  int64
 	size int
+}
+
+// blobAlias is the blob that stands for another, and its media type.
+type blobAlias struct {
+	to, mediaType string
 }
 
 // Node is one message (or compaction) in the session tree.
@@ -118,15 +132,16 @@ type Session struct {
 	roots []*Node
 	leaf  string // "" = before the first node
 
-	mu     sync.Mutex         // serialises writes
-	torn   bool               // the file may end in part of a line: mend it before writing (under mu)
-	blobs  map[string]blobLoc // sha -> blob entry in the file (under mu)
-	subs   []*subRecord       // subagent records, in file order (under mu)
-	Title  string             // generated title ("" = none yet)
-	goal   string             // the /goal condition (under mu)
-	agent  string             // the agent the session runs as (under mu)
-	Cwd    string             // working directory the session was started in ("" in files without a header)
-	ForkOf string             // id of the session this one was forked or cloned from ("" = none)
+	mu     sync.Mutex           // serialises writes
+	torn   bool                 // the file may end in part of a line: mend it before writing (under mu)
+	blobs  map[string]blobLoc   // sha -> blob entry in the file (under mu)
+	alias  map[string]blobAlias // sha of a blob Slim replaced -> the one that holds it now (under mu)
+	subs   []*subRecord         // subagent records, in file order (under mu)
+	Title  string               // generated title ("" = none yet)
+	goal   string               // the /goal condition (under mu)
+	agent  string               // the agent the session runs as (under mu)
+	Cwd    string               // working directory the session was started in ("" in files without a header)
+	ForkOf string               // id of the session this one was forked or cloned from ("" = none)
 }
 
 type Info struct {
@@ -195,6 +210,7 @@ func create(base, cwd, forkOf, id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	lockOpen(f)
 	s := &Session{ID: id, Path: path, f: f, nodes: map[string]*Node{}, Cwd: cwd, ForkOf: forkOf}
 	_, _, err = s.write(entry{Type: "header", ID: id, Cwd: cwd, Created: time.Now().Format(time.RFC3339), ForkOf: forkOf})
 	return s, err
@@ -220,12 +236,15 @@ func NewFrom(base, cwd string, history []llm.Message, forkOf string) (*Session, 
 // stopped in the middle of writing it) is cut off first: load skipped it,
 // and the next line appended would join it and be lost with it.
 func Open(path string) (*Session, []llm.Message, error) {
-	s, err := load(path)
+	// The file is held before it is read: a Slim under way is waited for,
+	// and none starts while the session is open (slim.go).
+	f, err := openHeld(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o600)
+	s, err := load(path)
 	if err != nil {
+		f.Close()
 		return nil, nil, err
 	}
 	s.f = f
@@ -299,6 +318,8 @@ type lightEntry struct {
 	Goal    string        `json:"goal"`
 	Agent   string        `json:"agent"`
 	SHA     string        `json:"sha"`
+	To      string        `json:"to"`
+	Media   string        `json:"media_type"`
 	Message *outlineEntry `json:"message"`
 	// subagent: all but its history
 	Key   string          `json:"key"`
@@ -398,6 +419,13 @@ func load(path string) (*Session, error) {
 					s.blobs = map[string]blobLoc{}
 				}
 				s.blobs[e.SHA] = blobLoc{off, len(line)}
+			}
+		case "alias":
+			if e.SHA != "" && e.To != "" {
+				if s.alias == nil {
+					s.alias = map[string]blobAlias{}
+				}
+				s.alias[e.SHA] = blobAlias{e.To, e.Media}
 			}
 		case "title":
 			s.Title = e.Title
@@ -644,7 +672,18 @@ func (r *fileReader) resolve(blocks []llm.Block) {
 		if b.Type != blockRef {
 			continue
 		}
-		data, ok := r.blob(strings.TrimPrefix(b.Data, refPrefix))
+		sha := strings.TrimPrefix(b.Data, refPrefix)
+		data, ok := r.blob(sha)
+		if !ok {
+			r.s.mu.Lock()
+			as, aliased := r.s.alias[sha]
+			r.s.mu.Unlock()
+			if aliased {
+				if data, ok = r.blob(as.to); ok && as.mediaType != "" {
+					b.MediaType = as.mediaType
+				}
+			}
+		}
 		if !ok {
 			*b = llm.Block{Type: llm.BlockText, Text: fmt.Sprintf("[%s %s is missing from the session file]", b.Name, b.MediaType)}
 			continue

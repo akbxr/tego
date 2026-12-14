@@ -169,6 +169,129 @@ func TestFromBytesPassThrough(t *testing.T) {
 	}
 }
 
+// render is a PNG like a 3D render or a photo: smooth shapes with grain,
+// which a PNG stores at about a byte a channel and a JPEG in a fraction.
+func render(w, h, noise int, alpha bool) (image.Image, []byte) {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	seed := uint32(1)
+	grain := func() int {
+		seed = seed*1664525 + 1013904223
+		return int(seed>>24)*noise/255 - noise/2
+	}
+	clamp := func(v int) uint8 { return uint8(max(0, min(255, v))) }
+	for y := range h {
+		for x := range w {
+			img.SetNRGBA(x, y, color.NRGBA{clamp(x*255/w + grain()), clamp(y*255/h + grain()), clamp((x+y)*255/(w+h) + grain()), 255})
+		}
+	}
+	if alpha {
+		img.SetNRGBA(3, 3, color.NRGBA{0, 0, 0, 0})
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return img, buf.Bytes()
+}
+
+// speckle is a PNG of black and white pixels, as hard-edged as small text:
+// a PNG stores it in bits, and a JPEG in more than that.
+func speckle(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	seed := uint32(7)
+	for y := range h {
+		for x := range w {
+			seed = seed*1664525 + 1013904223
+			v := uint8(seed>>31) * 255
+			img.SetNRGBA(x, y, color.NRGBA{v, v, v, 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+// A large PNG goes as a JPEG when that halves it, and stays a PNG when it
+// would not, or when it has transparency to lose.
+func TestLargePNGAsJPEG(t *testing.T) {
+	_, data := render(900, 700, 12, false)
+	if len(data) < slimFrom {
+		t.Fatalf("the test's render is only %d bytes", len(data))
+	}
+	blk, info, err := FromBytes(data, "render")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.MediaType != "image/jpeg" || blk.MediaType != "image/jpeg" || info.Width != 900 || info.Height != 700 || info.Bytes*2 > len(data) {
+		t.Fatalf("a %d-byte render went as %+v", len(data), info)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(blk.Data)
+	got, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil || got.Bounds().Dx() != 900 || got.Bounds().Dy() != 700 {
+		t.Fatalf("what went is not the image: %v", err)
+	}
+	// Close to the original: the grain is there, the picture is the same.
+	want, _ := png.Decode(bytes.NewReader(data))
+	var off int
+	for _, pt := range []image.Point{{10, 10}, {450, 350}, {880, 690}, {100, 600}} {
+		r1, g1, b1, _ := want.At(pt.X, pt.Y).RGBA()
+		r2, g2, b2, _ := got.At(pt.X, pt.Y).RGBA()
+		for _, d := range []int{int(r1>>8) - int(r2>>8), int(g1>>8) - int(g2>>8), int(b1>>8) - int(b2>>8)} {
+			off = max(off, d, -d)
+		}
+	}
+	if off > 24 {
+		t.Fatalf("a pixel is %d levels off", off)
+	}
+
+	for name, data := range map[string][]byte{
+		"transparent": func() []byte { _, d := render(900, 700, 12, true); return d }(),
+		"hard edges":  speckle(1000, 900),
+		"small":       func() []byte { _, d := render(120, 90, 12, false); return d }(),
+	} {
+		blk, info, err := FromBytes(data, name)
+		if err != nil || info.MediaType != "image/png" || blk.Data != base64.StdEncoding.EncodeToString(data) {
+			t.Errorf("%s (%d bytes): went as %+v, %v", name, len(data), info, err)
+		}
+	}
+}
+
+// One over the size limit is made smaller, then judged the same way.
+func TestResizedPNGAsJPEG(t *testing.T) {
+	_, data := render(2000, 500, 12, false)
+	_, info, err := FromBytes(data, "wide")
+	if err != nil || info.MediaType != "image/jpeg" || info.Width != MaxLongEdge {
+		t.Fatalf("%+v, %v", info, err)
+	}
+	_, data = render(2000, 500, 12, true)
+	_, info, err = FromBytes(data, "wide and transparent")
+	if err != nil || info.MediaType != "image/png" || info.Width != MaxLongEdge {
+		t.Fatalf("%+v, %v", info, err)
+	}
+}
+
+// Slim does to stored data what FromBytes does to a file.
+func TestSlim(t *testing.T) {
+	_, data := render(900, 700, 12, false)
+	b64 := base64.StdEncoding.EncodeToString(data)
+	if !Slimmable(b64[:16]) {
+		t.Fatal("a PNG is not slimmable")
+	}
+	mt, small, ok := Slim(b64)
+	blk, _, _ := FromBytes(data, "")
+	if !ok || mt != "image/jpeg" || small != blk.Data {
+		t.Fatalf("Slim = %s, %d bytes, %v; FromBytes sends %d", mt, len(small), ok, len(blk.Data))
+	}
+	if _, _, ok := Slim(small); ok || Slimmable(small[:16]) {
+		t.Fatal("a JPEG was slimmed")
+	}
+	_, data = render(900, 700, 12, true)
+	if _, _, ok := Slim(base64.StdEncoding.EncodeToString(data)); ok {
+		t.Fatal("a transparent PNG was slimmed")
+	}
+	if _, _, ok := Slim("iVBORw0KGgo" + strings.Repeat("A", slimFrom)); ok {
+		t.Fatal("data that is no image was slimmed")
+	}
+}
+
 func TestParseAppleScriptData(t *testing.T) {
 	got, err := parseAppleScriptData([]byte("«data PNGf89504E470D0A1A0A0001»\n"))
 	if err != nil || string(got) != "\x89PNG\r\n\x1a\n\x00\x01" {

@@ -50,6 +50,7 @@ type Config struct {
 	UpdateCheck     string                         `json:"update_check,omitempty"`         // "off" stops the daily check for a newer release
 	Gzip            *bool                          `json:"gzip_requests,omitempty"`        // compress large request bodies to the hosts known to take that (default on)
 	LSP             *bool                          `json:"lsp,omitempty"`                  // check edits with the installed language servers (default on)
+	Slim            *bool                          `json:"slim_sessions,omitempty"`        // write a session file again without its dead weight when it is opened (default on)
 	Transcribe      bool                           `json:"transcribe,omitempty"`           // transcribe audio with a local whisper for models that can't hear (default off: a whisper loads a model of a GB or more)
 	LSPServers      map[string]json.RawMessage     `json:"lsp_servers,omitempty"`          // add or change servers by name; false turns a built-in one off (lsp.Specs)
 	ContextWindow   int                            `json:"context_window,omitempty"`
@@ -331,6 +332,9 @@ func (c *Config) AutoCompactEnabled() bool { return c.AutoCompact == nil || *c.A
 
 // GzipEnabled reports whether large request bodies go compressed.
 func (c *Config) GzipEnabled() bool { return c.Gzip == nil || *c.Gzip }
+
+// SlimEnabled is slim_sessions: on unless set to false.
+func (c *Config) SlimEnabled() bool { return c.Slim == nil || *c.Slim }
 
 // LSPEnabled is lsp: on unless set to false.
 func (c *Config) LSPEnabled() bool { return c.LSP == nil || *c.LSP }

@@ -85,6 +85,7 @@ Usage:
   tego login [provider]           Claude Pro/Max, ChatGPT, Google Antigravity, or store an API key
   tego logout <provider>
   tego usage                      subscription limits of every logged-in account
+  tego slim [-n] [session…]       session files without what nothing reads any more (-n: only say)
   tego acp                        Agent Client Protocol agent on stdio, for editors (Zed, JetBrains, Neovim…)
   tego stats [-r 7d] [-j]         usage statistics in the terminal (-j: JSON)
   tego stats serve                usage dashboard in the browser
@@ -250,6 +251,8 @@ func run() error {
 			return cmdWorktree(cfg.Dir, args[1:])
 		case "trust":
 			return cmdTrust(cfg.Dir, args[1:])
+		case "slim":
+			return cmdSlim(cfg, args[1:])
 		case "usage":
 			start := time.Now()
 			all := fetchUsage(context.Background(), cfg, store)
@@ -821,6 +824,7 @@ func (a *app) resume(ref string) error {
 	if err != nil {
 		return err
 	}
+	slimOnOpen(a.cfg, path, a.ui.Dim)
 	s, msgs, err := session.Open(path)
 	if err != nil {
 		return err
