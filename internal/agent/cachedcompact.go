@@ -117,32 +117,34 @@ func (a *Agent) warmFor(s sentRequest) time.Duration {
 	return warm - warm/10 // a miss rewrites the whole context
 }
 
-// cachedSummary asks for the summary as the conversation's next turn. It
-// returns "" and why not when the transcript way should run; err only when
-// ctx ended.
-func (a *Agent) cachedSummary(ctx context.Context, tail []llm.Message, focus, transcript string) (summary, how, why string, err error) {
+// cachedRequest is the request that asks for the summary as the
+// conversation's next turn, or nil and why not when the transcript way
+// should run (no reason: nothing was sent yet). own gives the request its
+// own copy of every message's blocks, for one sent while the turn goes on
+// (which may elide old blocks meanwhile).
+func (a *Agent) cachedRequest(ctx context.Context, tail []llm.Message, focus, transcript string, own bool) (*llm.Request, string) {
 	s := a.sent
 	switch {
 	case s.n == 0 || s.at.IsZero():
-		return "", "", "", nil // nothing sent yet this session: nothing cached to read
+		return nil, "" // nothing sent yet this session: nothing cached to read
 	case s.n >= len(a.Messages) || a.Messages[s.n].Role != llm.RoleAssistant:
-		return "", "", "the history changed since the last request", nil
+		return nil, "the history changed since the last request"
 	case s.req.Model != a.Model || !sameProvider(s.provider, a.Provider):
-		return "", "", "the model changed", nil
+		return nil, "the model changed"
 	case s.usage.CacheRead+s.usage.CacheWrite == 0:
-		return "", "", "the provider reported no prompt cache", nil
+		return nil, "the provider reported no prompt cache"
 	}
 	if a.now().Sub(s.at) > a.warmFor(s) {
-		return "", "", "the prompt cache has expired", nil
+		return nil, "the prompt cache has expired"
 	}
 	prompt := s.usage.Input + s.usage.CacheRead + s.usage.CacheWrite
 	instr := cachedInstruction(a.Messages, tail, focus)
 	if instr == "" {
-		return "", "", "the first kept message has no text to point at", nil
+		return nil, "the first kept message has no text to point at"
 	}
 	fresh := estimateTokens(a.Messages[s.n:]) + len(instr)/4
 	if a.ContextWindow > 0 && prompt+fresh+summaryRoom > a.ContextWindow {
-		return "", "", "the window has no room for it", nil
+		return nil, "the window has no room for it"
 	}
 	// Reading everything at a tenth of the price against the cut-down
 	// transcript at full price. Seeing the whole conversation is worth up
@@ -153,41 +155,25 @@ func (a *Agent) cachedSummary(ctx context.Context, tail []llm.Message, focus, tr
 		cost += thinkingCost
 	}
 	if plain := len(transcript)/4 + len(summaryPrompt)/4; cost > max(plain+plain/2, plain+10_000) {
-		return "", "", "cheaper here", nil
+		return nil, "cheaper here"
 	}
 	if hashMessages(a.Messages[:s.n]) != s.sum {
-		return "", "", "the history changed since the last request", nil
+		return nil, "the history changed since the last request"
 	}
 
 	req := s.req
-	req.Messages = append(slices.Clip(a.Messages), llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: instr}}})
+	req.Messages = make([]llm.Message, 0, len(a.Messages)+1)
+	for _, m := range a.Messages {
+		if own {
+			m.Blocks = slices.Clone(m.Blocks)
+		}
+		req.Messages = append(req.Messages, m)
+	}
+	req.Messages = append(req.Messages, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: instr}}})
 	req.Class = llm.ClassCompaction
 	req.CachePrefix = s.n
 	req.Messages = a.mediaBudget(a.audioAsText(ctx, a.videoAsFrames(ctx, req.Messages)), false)
-	msg, err := a.Provider.Stream(ctx, &req, func(llm.Event) {})
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", "", "", ctx.Err()
-		}
-		return "", "", "the cached request failed: " + err.Error(), nil
-	}
-	a.addUsage(msg.Usage)
-	for _, b := range msg.Blocks {
-		if b.Type == llm.BlockToolUse {
-			return "", "", "the model called a tool instead", nil
-		}
-	}
-	summary = strings.TrimSpace(textOf(msg))
-	if summary == "" {
-		return "", "", "the model wrote no summary", nil
-	}
-	how = "from the conversation"
-	if u := msg.Usage; u != nil {
-		if total := u.Input + u.CacheRead + u.CacheWrite; total > 0 {
-			how += fmt.Sprintf(", %d%% of ~%.0fk tokens read from the prompt cache", u.CacheRead*100/total, float64(total)/1000)
-		}
-	}
-	return summary, how, "", nil
+	return &req, ""
 }
 
 // cachedInstruction is the turn that asks for the summary. With a kept
@@ -211,7 +197,13 @@ func cachedInstruction(msgs, tail []llm.Message, focus string) string {
 		}
 		b.WriteString("Summarise the conversation before " + which)
 		if nth > 1 {
-			fmt.Fprintf(&b, " (occurrence %d of such a message, not an earlier one)", nth)
+			fmt.Fprintf(&b, " (occurrence %d of such a message, not an earlier one", nth)
+			// Counting alone goes wrong (a model took the 2nd of 4 for the
+			// 4th, and two rounds were in neither summary nor history).
+			if after := endOf(msgs[len(msgs)-len(tail)-1]); after != "" {
+				b.WriteString("; it comes right after " + after)
+			}
+			b.WriteString(")")
 		}
 		fmt.Fprintf(&b, ". That message and the %d after it are kept word for word right after your summary, so leave out everything from that message on: what it and later messages read, found, said or did is not part of the summary, and that work is not done yet as far as the summary goes. Describe the current state as it was just before that message.", len(tail)-1)
 	}
@@ -254,6 +246,52 @@ func pointAt(m llm.Message) string {
 		return whose + " that begins: «" + begin(text, 160) + "»"
 	}
 	return ""
+}
+
+// endOf describes the message before a cut, to tell the cut from earlier
+// messages like the one it is at: how its last tool result begins, or as
+// pointAt.
+func endOf(m llm.Message) string {
+	for i := len(m.Blocks) - 1; i >= 0; i-- {
+		if bl := m.Blocks[i]; bl.Type == llm.BlockToolResult {
+			if t := strings.Join(strings.Fields(begin(bl.Content, 2000)), " "); t != "" {
+				return "the tool result that begins: «" + begin(t, 160) + "»"
+			}
+			return ""
+		}
+	}
+	return pointAt(m)
+}
+
+// uniqueCutTries is how many boundaries after a cut uniqueCut looks at.
+const uniqueCutTries = 8
+
+// uniqueCut moves a cut to the next boundary (an assistant message or a
+// typed prompt) that no message before it reads like, when the one it is
+// at has such a double: the request for the summary points at the cut by
+// how its message begins, and "the 4th message that calls sleep 3" is a
+// count a model gets wrong. A little less is kept then. With no such
+// boundary near, the cut stays.
+func (a *Agent) uniqueCut(cut int) int {
+	if cut <= 0 || cut >= len(a.Messages) {
+		return cut
+	}
+	seen := map[string]bool{}
+	for _, m := range a.Messages[:cut] {
+		seen[pointAt(m)] = true
+	}
+	for i, tries := cut, 0; i < len(a.Messages) && tries < uniqueCutTries; i++ {
+		m := a.Messages[i]
+		w := pointAt(m)
+		if m.Role == llm.RoleAssistant || isPrompt(m) {
+			if w != "" && !seen[w] {
+				return i
+			}
+			tries++
+		}
+		seen[w] = true
+	}
+	return cut
 }
 
 // begin is s's first n runes, and "…" when there is more.

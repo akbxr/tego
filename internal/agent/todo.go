@@ -207,6 +207,7 @@ func (a *Agent) TodoState() ([]Todo, int) {
 // checkpoint and restoring the latest todo list found in the history.
 func (a *Agent) SetHistory(msgs []llm.Message) {
 	a.Messages = msgs
+	a.dropPrepared() // a summary of the history before
 	a.forgetAsides()
 	a.noteInterrupted() // calls tego stopped during get a result, or the provider refuses the history
 	msgs = a.Messages

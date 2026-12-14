@@ -123,6 +123,32 @@ func (a *Agent) needsElide() bool {
 // reports how many blocks it changed and the tokens saved (estimated from
 // the removed text). The history is left as is when the cut is too small.
 func (a *Agent) elide(minSave int) (changed, saved int) {
+	next, changed, saved := a.elidePlan()
+	before := a.EstimateContext()
+	if changed == 0 || saved < minSave {
+		// Nothing worth a cache rebuild: wait until the context grows again.
+		a.elideFloor = before + a.elideGap()
+		return 0, 0
+	}
+	for i, blocks := range next {
+		m := a.Messages[i]
+		m.Blocks = blocks
+		a.Messages[i] = m
+	}
+	// Recorded usage describes the longer history. Measure from it rather
+	// than re-estimate the whole history from its text: that misses what
+	// the text doesn't show (Gemini counted 100k where the text gave 32k),
+	// which made one pass look like a 68k cut when it took 7k.
+	stripUsage(a.Messages)
+	a.ctxRewrite, a.ctxRewriteAt = max(before-saved, 0), len(a.Messages)
+	a.elideFloor = a.EstimateContext() + a.elideGap()
+	return changed, saved
+}
+
+// elidePlan is what an elision pass would do now: the new blocks of the
+// messages it changes, how many blocks those are and the tokens saved. It
+// changes nothing.
+func (a *Agent) elidePlan() (next map[int][]llm.Block, changed, saved int) {
 	end := a.keepCut()
 	if end < 0 {
 		// The recent window alone is over budget: elide everything but the
@@ -138,7 +164,7 @@ func (a *Agent) elide(minSave int) (changed, saved int) {
 		}
 	}
 	mediaEnd := min(end, a.recentPrompts(keepMediaPrompts))
-	next := map[int][]llm.Block{} // message index -> its new blocks, applied only if worth it
+	next = map[int][]llm.Block{} // message index -> its new blocks, applied only if worth it
 	for i := range end {
 		m := a.Messages[i]
 		var blocks []llm.Block // copy on first change: the session tree shares the originals
@@ -167,25 +193,7 @@ func (a *Agent) elide(minSave int) (changed, saved int) {
 			next[i] = blocks
 		}
 	}
-	before := a.EstimateContext()
-	if changed == 0 || saved < minSave {
-		// Nothing worth a cache rebuild: wait until the context grows again.
-		a.elideFloor = before + a.elideGap()
-		return 0, 0
-	}
-	for i, blocks := range next {
-		m := a.Messages[i]
-		m.Blocks = blocks
-		a.Messages[i] = m
-	}
-	// Recorded usage describes the longer history. Measure from it rather
-	// than re-estimate the whole history from its text: that misses what
-	// the text doesn't show (Gemini counted 100k where the text gave 32k),
-	// which made one pass look like a 68k cut when it took 7k.
-	stripUsage(a.Messages)
-	a.ctxRewrite, a.ctxRewriteAt = max(before-saved, 0), len(a.Messages)
-	a.elideFloor = a.EstimateContext() + a.elideGap()
-	return changed, saved
+	return next, changed, saved
 }
 
 // warmMinSave is the cut a warm pass needs: elideMinSave, and a quarter of

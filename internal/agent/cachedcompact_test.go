@@ -179,6 +179,43 @@ func TestCompactSmallConversationUsesTheTranscript(t *testing.T) {
 	}
 }
 
+// A cut at a message that earlier ones read like moves to the next
+// boundary that none does; with none near, or at the history's end, it
+// stays.
+func TestUniqueCut(t *testing.T) {
+	sleep := func(id string) llm.Message { return assistant(call(id, "bash", `{"command":"sleep 3"}`)) }
+	read := func(id, path string) llm.Message { return assistant(call(id, "read", `{"path":"`+path+`"}`)) }
+	res := func(id string) llm.Message {
+		return llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{result(id, "ok")}}
+	}
+	a := &Agent{Messages: []llm.Message{
+		{Role: llm.RoleUser, Blocks: []llm.Block{text("read them")}}, // 0
+		read("r1", "a"), res("r1"), sleep("s1"), res("s1"), // 1-4
+		read("r2", "b"), res("r2"), sleep("s2"), res("s2"), // 5-8
+		read("r3", "c"), res("r3"), sleep("s3"), res("s3"), // 9-12
+	}}
+	for cut, want := range map[int]int{
+		1: 1, 3: 3, // the first of their kind
+		5:  5,  // a read of another file
+		7:  9,  // the second sleep: the read after it
+		11: 11, // the third: nothing after it to move to
+		13: 13, -1: -1, 0: 0,
+	} {
+		if got := a.uniqueCut(cut); got != want {
+			t.Errorf("uniqueCut(%d) = %d, want %d", cut, got, want)
+		}
+	}
+	// Only doubles for as far as it looks: the cut stays.
+	b := &Agent{Messages: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{text("wait")}}}}
+	for i := range 12 {
+		id := fmt.Sprintf("s%d", i)
+		b.Messages = append(b.Messages, sleep(id), res(id))
+	}
+	if got := b.uniqueCut(3); got != 3 {
+		t.Errorf("uniqueCut among doubles = %d", got)
+	}
+}
+
 // The instruction tells apart a kept message from earlier ones that begin
 // the same, and points at a message of only tool calls by its first call.
 func TestPointAt(t *testing.T) {
@@ -189,7 +226,7 @@ func TestPointAt(t *testing.T) {
 		same, {Role: llm.RoleUser, Blocks: []llm.Block{result("a", "ok")}},
 	}
 	instr := cachedInstruction(msgs, msgs[3:], "")
-	if !strings.Contains(instr, "before your message that begins: «Running the tests.» (occurrence 2 of such a message, not an earlier one). That message and the 1 after it") {
+	if !strings.Contains(instr, "before your message that begins: «Running the tests.» (occurrence 2 of such a message, not an earlier one; it comes right after the tool result that begins: «FAIL»). That message and the 1 after it") {
 		t.Fatalf("instruction:\n%s", instr)
 	}
 	if got := pointAt(msgs[0]); got != "the user message that begins: «fix the bug»" {

@@ -147,6 +147,7 @@ func (a *Agent) applyRewind() bool {
 	next[len(next)-1] = last
 
 	a.Messages = next
+	a.checkPrepared()
 	a.ctxRewrite, a.ctxRewriteAt = 0, 0
 	a.LastCtx = a.EstimateContext()
 	if err := a.Session.Compacted(next); err != nil {

@@ -744,6 +744,7 @@ func (a *app) init(spec, thinking string) error {
 		// a more conservative warm elision threshold.
 		CacheWritePremium: statsPrices(a.cfg).CacheWritePremium,
 		CacheReadRatio:    statsPrices(a.cfg).CacheReadRatio,
+		BackgroundCompact: a.cfg.BackgroundCompactEnabled(),
 	}
 	if a.tui != nil {
 		a.ag.Steer = a.takeSteering // messages typed mid-turn steer it

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/akbxr/tego/internal/llm"
@@ -81,7 +82,11 @@ func stripUsage(msgs []llm.Message) {
 // earliest safe boundary (an assistant message or a typed prompt, so no
 // tool call is separated from its result) whose suffix fits the keep
 // budget. -1 means summarise everything.
-func (a *Agent) keepCut() int {
+func (a *Agent) keepCut() int { return a.cutKeeping(a.keepBudget()) }
+
+// keepBudget is how many tokens of the most recent messages a compaction
+// keeps verbatim.
+func (a *Agent) keepBudget() int {
 	keep := a.KeepRecent
 	if keep <= 0 {
 		keep = defaultKeepRecent
@@ -89,6 +94,11 @@ func (a *Agent) keepCut() int {
 	if half := a.CompactAt() / 2; half > 0 && keep > half {
 		keep = half
 	}
+	return keep
+}
+
+// cutKeeping is keepCut for a budget of keep tokens.
+func (a *Agent) cutKeeping(keep int) int {
 	cut, acc := -1, 0
 	for i := len(a.Messages) - 1; i >= 1; i-- {
 		acc += estimateTokens(a.Messages[i : i+1])
@@ -194,7 +204,8 @@ func changedFiles(msgs []llm.Message) []string {
 }
 
 // Compact summarises older history and keeps the most recent messages
-// verbatim. focus optionally steers the summary (/compact <focus>).
+// verbatim. focus optionally steers the summary (/compact <focus>). A
+// summary asked for ahead of time (bgcompact.go) is used when it is there.
 func (a *Agent) Compact(ctx context.Context, focus string) error {
 	if a.Provider == nil {
 		return ErrNoModel
@@ -202,41 +213,107 @@ func (a *Agent) Compact(ctx context.Context, focus string) error {
 	if len(a.Messages) < 2 {
 		return errors.New("nothing to compact")
 	}
-	head, tail := a.Messages, []llm.Message(nil)
-	if cut := a.keepCut(); cut > 0 {
-		head, tail = a.Messages[:cut], a.Messages[cut:]
+	if focus == "" {
+		if used, err := a.usePrepared(ctx); used || err != nil {
+			return err
+		}
 	}
-	transcript := a.fitTranscript(renderTranscript(head))
-	// The conversation's next turn reads its prompt cache and sees all of
-	// it; a transcript is the way when that can't be done or costs more.
-	summary, how, why, err := a.cachedSummary(ctx, tail, focus, transcript)
+	a.dropPrepared()
+	cut := a.uniqueCut(a.keepCut())
+	if cut <= 0 {
+		cut = len(a.Messages) // the recent messages alone are over the budget: all of it
+	}
+	summary, how, used, err := a.planSummary(ctx, cut, focus, false).run(ctx)
+	for _, u := range used {
+		a.addUsage(u)
+	}
 	if err != nil {
 		return err
 	}
-	if summary == "" {
-		instr := summaryPrompt
-		if focus != "" {
-			instr += "\n\nFocus especially on: " + focus
-		}
-		req := &llm.Request{
-			Model: a.Model, System: instr, SessionID: a.SessionID, Class: llm.ClassCompaction,
-			Messages: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText,
-				Text: "<transcript>\n" + transcript + "\n</transcript>\n\nWrite the handoff summary now."}}}},
-		}
-		msg, err := a.Provider.Stream(ctx, req, func(llm.Event) {})
-		if err != nil {
-			return err
-		}
-		a.addUsage(msg.Usage)
-		summary = strings.TrimSpace(textOf(msg))
-		if summary == "" {
-			return errors.New("model returned an empty summary")
-		}
-		how = "from a transcript"
-		if why != "" {
-			how += " (" + why + ")"
+	a.installSummary(summary, how, cut)
+	return nil
+}
+
+// summaryPlan is how a summary is asked for: as the conversation's next
+// turn, which reads its prompt cache and sees all of it, when that can be
+// done and pays; from a transcript otherwise, or when that fails. It holds
+// all it needs, so it can run while the turn goes on.
+type summaryPlan struct {
+	provider   llm.Provider
+	cached     *llm.Request // nil: the transcript way, and why says why
+	why        string
+	transcript *llm.Request
+}
+
+// planSummary plans the summary of Messages[:cut]. own gives the plan its
+// own copy of what it sends, for one that runs while the turn goes on.
+func (a *Agent) planSummary(ctx context.Context, cut int, focus string, own bool) summaryPlan {
+	head, tail := a.Messages[:cut], a.Messages[cut:]
+	transcript := a.fitTranscript(renderTranscript(head))
+	p := summaryPlan{provider: a.Provider}
+	p.cached, p.why = a.cachedRequest(ctx, tail, focus, transcript, own)
+	instr := summaryPrompt
+	if focus != "" {
+		instr += "\n\nFocus especially on: " + focus
+	}
+	p.transcript = &llm.Request{
+		Model: a.Model, System: instr, SessionID: a.SessionID, Class: llm.ClassCompaction,
+		Messages: []llm.Message{{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText,
+			Text: "<transcript>\n" + transcript + "\n</transcript>\n\nWrite the handoff summary now."}}}},
+	}
+	return p
+}
+
+// run asks for the summary. It returns the summary, how it was made, and
+// the usage of the requests it took. It touches nothing of the agent.
+func (p summaryPlan) run(ctx context.Context) (summary, how string, used []*llm.Usage, err error) {
+	why := p.why
+	if p.cached != nil {
+		msg, err := p.provider.Stream(ctx, p.cached, func(llm.Event) {})
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return "", "", used, ctx.Err()
+		case err != nil:
+			why = "the cached request failed: " + err.Error()
+		default:
+			used = append(used, msg.Usage)
+			summary = strings.TrimSpace(textOf(msg))
+			switch {
+			case slices.ContainsFunc(msg.Blocks, func(b llm.Block) bool { return b.Type == llm.BlockToolUse }):
+				why = "the model called a tool instead"
+			case summary == "":
+				why = "the model wrote no summary"
+			default:
+				how = "from the conversation"
+				if u := msg.Usage; u != nil {
+					if total := u.Input + u.CacheRead + u.CacheWrite; total > 0 {
+						how += fmt.Sprintf(", %d%% of ~%.0fk tokens read from the prompt cache", u.CacheRead*100/total, float64(total)/1000)
+					}
+				}
+				return summary, how, used, nil
+			}
 		}
 	}
+	msg, err := p.provider.Stream(ctx, p.transcript, func(llm.Event) {})
+	if err != nil {
+		return "", "", used, err
+	}
+	used = append(used, msg.Usage)
+	summary = strings.TrimSpace(textOf(msg))
+	if summary == "" {
+		return "", "", used, errors.New("model returned an empty summary")
+	}
+	how = "from a transcript"
+	if why != "" {
+		how += " (" + why + ")"
+	}
+	return summary, how, used, nil
+}
+
+// installSummary makes the history the summary of Messages[:cut], made how,
+// and the messages from cut on.
+func (a *Agent) installSummary(summary, how string, cut int) {
+	head, tail := a.Messages[:cut], a.Messages[cut:]
 	// All of the history, kept tail included: the list says "so far".
 	if files := changedFiles(a.Messages); len(files) > 0 {
 		shown := files[max(len(files)-maxFilesListed, 0):] // the most recent ones
@@ -257,7 +334,7 @@ func (a *Agent) Compact(ctx context.Context, focus string) error {
 
 	var next []llm.Message
 	switch {
-	case tail == nil:
+	case len(tail) == 0:
 		cont := wrapped
 		if last := a.Messages[len(a.Messages)-1]; last.Role == llm.RoleUser && !isPrompt(last) {
 			cont += "\n\nContinue the task from where it left off."
@@ -287,7 +364,6 @@ func (a *Agent) Compact(ctx context.Context, focus string) error {
 		a.UI.OnInfo("session write failed: " + err.Error())
 	}
 	a.UI.OnInfo(fmt.Sprintf("compacted ~%.1fk → ~%.1fk tokens (kept %d recent messages; summary %s)", float64(before)/1000, float64(a.LastCtx)/1000, len(tail), how))
-	return nil
 }
 
 // fitTranscript keeps the summarisation request inside the context window:

@@ -58,6 +58,7 @@ type Config struct {
 	AutoCompact     *bool                          `json:"auto_compact,omitempty"`
 	CompactAt       int                            `json:"compact_at_percent,omitempty"`  // auto-compact above this % of the window (default: window - max(15%, 16k))
 	KeepRecent      int                            `json:"compact_keep_tokens,omitempty"` // recent tokens kept verbatim when compacting (default 20000)
+	BgCompact       *bool                          `json:"background_compact,omitempty"`  // near the threshold, ask for the summary while the turn goes on, so the compaction has no wait (default on)
 	IdleCompact     *bool                          `json:"idle_compact,omitempty"`        // after a break the prompt cache did not survive, compact a long context rather than cache it all again (default on)
 	IdleTokens      int                            `json:"idle_compact_tokens,omitempty"` // how long: above this many tokens (default 200000)
 	KeepAlive       string                         `json:"cache_keepalive,omitempty"`     // keep the prompt cache warm while idle: "auto" (default), a duration such as "8h", or "off"
@@ -329,6 +330,9 @@ func objectKeys(data []byte) ([]string, map[string]json.RawMessage, error) {
 }
 
 func (c *Config) AutoCompactEnabled() bool { return c.AutoCompact == nil || *c.AutoCompact }
+
+// BackgroundCompactEnabled is background_compact: on unless set to false.
+func (c *Config) BackgroundCompactEnabled() bool { return c.BgCompact == nil || *c.BgCompact }
 
 // GzipEnabled reports whether large request bodies go compressed.
 func (c *Config) GzipEnabled() bool { return c.Gzip == nil || *c.Gzip }

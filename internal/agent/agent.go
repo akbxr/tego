@@ -139,6 +139,9 @@ type Agent struct {
 	KeepRecent     int // tokens kept verbatim when compacting; 0 = 20k
 	IdleCompactAt  int // after a break the cache did not survive, compact above this many tokens (idle.go); 0 = never
 	MaxTurns       int // 0 = unlimited
+	// BackgroundCompact asks for a compaction's summary ahead of time,
+	// while the turn goes on (bgcompact.go).
+	BackgroundCompact bool
 	// MaxTime is how long one run of a subagent may take (timelimit.go);
 	// 0 = unlimited.
 	MaxTime  time.Duration
@@ -173,6 +176,7 @@ type Agent struct {
 	// sent is the last request that got a reply, which a compaction can
 	// repeat to read its prompt cache.
 	sent  sentRequest
+	prep  *prepared // the next compaction's summary, asked for ahead of time (bgcompact.go)
 	ka    keepAliveState
 	clock func() time.Time // tests; nil = time.Now
 	stuck stuckState
@@ -393,6 +397,11 @@ func (a *Agent) loop(ctx context.Context) error {
 	if !a.Subagent || a.declined == nil { // a subagent keeps its parent's
 		a.declined = new(atomic.Bool)
 	}
+	if a.Subagent {
+		// Its run is its life: a summary still being written when it ends
+		// is for nothing. (The session's is for the next prompt.)
+		defer a.dropPrepared()
+	}
 	if a.Provider == nil {
 		return ErrNoModel
 	}
@@ -469,6 +478,8 @@ func (a *Agent) loop(ctx context.Context) error {
 				a.UI.OnInfo("auto-compaction failed: " + err.Error())
 			}
 		}
+		// Near the threshold: the summary is written while the work goes on.
+		a.prepareCompact(ctx)
 		class := llm.ClassMain
 		if a.Subagent {
 			class = llm.ClassSubagent

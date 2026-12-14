@@ -346,6 +346,7 @@ func (s *acpServer) open(cwd string, servers []acp.MCPServer, id string) (*acpSe
 		CompactPercent:    cfg.CompactAt,
 		KeepRecent:        cfg.KeepRecent,
 		IdleCompactAt:     cfg.IdleCompactAt(),
+		BackgroundCompact: cfg.BackgroundCompactEnabled(),
 		UI:                sess,
 		SessionID:         uuid4(),
 		LongCache:         true, // an editor session pauses between prompts like the terminal's

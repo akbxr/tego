@@ -821,7 +821,7 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 		depth:    p.depth + 1,
 		Provider: p.Provider, ProviderName: p.ProviderName, Model: p.Model, Thinking: p.Thinking, Fast: p.Fast,
 		System: t.System, Tools: t.subTools(env), Dynamic: dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
-		ContextWindow: p.ContextWindow, AutoCompact: true, MaxTurns: t.MaxTurns, MaxTime: t.MaxTime, Subagent: true, ToolStat: p.ToolStat,
+		ContextWindow: p.ContextWindow, AutoCompact: true, BackgroundCompact: p.BackgroundCompact, MaxTurns: t.MaxTurns, MaxTime: t.MaxTime, Subagent: true, ToolStat: p.ToolStat,
 		CacheWritePremium: p.CacheWritePremium, Env: p.Env, Plan: p.Plan, MaxOutputTokens: p.MaxOutputTokens,
 		Perms: p.Perms, Approve: p.Approve, Name: name, declined: task.declined, Hooks: p.Hooks,
 	}
