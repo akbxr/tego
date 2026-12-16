@@ -318,6 +318,11 @@ func (a *Agent) run(ctx context.Context, t tools.Tool, call llm.Block) (res llm.
 		out += "\n\n" + note
 	}
 	res.Content = capResult(out)
+	// The instruction files of the subfolders it worked in go beside the
+	// results, where clearing old tool output leaves them.
+	if note := a.folderNotes(call); note != "" {
+		a.holdNote(note)
+	}
 	return res
 }
 

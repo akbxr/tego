@@ -43,15 +43,12 @@ func LoadContextFiles(home, cwd string) []ContextFile {
 		if seen[path] {
 			return false
 		}
-		data, err := os.ReadFile(path)
-		if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		f, ok := loadContextFile(path)
+		if !ok {
 			return false
 		}
 		seen[path] = true
-		if len(data) > maxContextFileBytes {
-			data = append(data[:maxContextFileBytes], "\n…(truncated)"...)
-		}
-		out = append(out, ContextFile{Path: path, Content: string(data)})
+		out = append(out, f)
 		return true
 	}
 	add(filepath.Join(home, "AGENTS.md"))
@@ -75,6 +72,38 @@ func LoadContextFiles(home, cwd string) []ContextFile {
 		add(filepath.Join(d, ".tego", "AGENTS.md"))
 	}
 	return out
+}
+
+// loadContextFile reads the instruction file at path, cut at
+// maxContextFileBytes; false when there is none or it is empty.
+func loadContextFile(path string) (ContextFile, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return ContextFile{}, false
+	}
+	if len(data) > maxContextFileBytes {
+		data = append(data[:maxContextFileBytes], "\n…(truncated)"...)
+	}
+	return ContextFile{Path: path, Content: string(data)}, true
+}
+
+// RememberFile is the instruction file a rule for the project in cwd is
+// added to: its AGENTS.md, or the CLAUDE.md that is read in its place when
+// there is no AGENTS.md (one made now would hide it).
+func RememberFile(cwd string) string {
+	agents := filepath.Join(cwd, "AGENTS.md")
+	if _, ok := loadContextFile(agents); ok {
+		return agents
+	}
+	if claude := filepath.Join(cwd, "CLAUDE.md"); fileHasText(claude) {
+		return claude
+	}
+	return agents
+}
+
+func fileHasText(path string) bool {
+	_, ok := loadContextFile(path)
+	return ok
 }
 
 // projectConfigDirs are the per-project folders whose skills/ and commands/

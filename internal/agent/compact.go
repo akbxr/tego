@@ -325,6 +325,9 @@ func (a *Agent) installSummary(summary, how string, cut int) {
 	summary += renderSkills(usedSkills(a.Messages))
 	// Only the summarised messages: the kept tail has the rest verbatim.
 	summary += summarisedPrompts(head).render()
+	// The instruction files of subfolders and the rules remembered, which
+	// the head had: before the todo list, which is read back to its end.
+	summary += a.carriedNotes(tail)
 	// The todo calls are summarised away with the head: carry the exact list
 	// over so the model and the UI keep agreeing (and a resume restores it).
 	if todos := a.Todos(); len(todos) > 0 {

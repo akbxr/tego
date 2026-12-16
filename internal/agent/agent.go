@@ -53,6 +53,10 @@ type Agent struct {
 	// FastActive says whether the last response actually ran fast.
 	Fast, FastActive bool
 	System           string
+	// Folder is the folder the agent works in (a subagent in a worktree:
+	// that). The instruction files of its subfolders reach the model when a
+	// tool first works there (folderrules.go); "": never.
+	Folder string
 	// Role is the agent definition the session runs as (tego --agent); nil:
 	// none. Its instructions follow System in every request, and its tools
 	// and disallowedTools limit Tools and Dynamic, and the agents its tasks
@@ -222,6 +226,8 @@ type Agent struct {
 	activated  map[string]bool // deferred MCP tools loaded into the request
 	instructed map[string]bool // MCP servers whose instructions the conversation has (mcpnotes.go)
 	heldNotes  []string        // their instructions for the next request, beside tool references
+	ruled      map[string]bool // subfolders' instruction files the conversation has (folderrules.go)
+	remembered []string        // rules added with /remember in this session, as passed on
 
 	holdMu sync.Mutex
 	hold   <-chan struct{} // calls that may change files wait for it to close (hold.go)

@@ -337,6 +337,7 @@ func (s *acpServer) open(cwd string, servers []acp.MCPServer, id string) (*acpSe
 	sess.skills = skills
 	ag := &agent.Agent{
 		System:            agent.SystemPrompt(cwd, files, skills, agent.Interactive),
+		Folder:            cwd,
 		Env:               func() string { return agent.EnvNote(cwd) },
 		Notices:           env.ShellNotices,
 		Thinking:          firstNonEmpty(cfg.Thinking, llm.ThinkingMedium),

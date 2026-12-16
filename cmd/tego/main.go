@@ -728,6 +728,7 @@ func (a *app) init(spec, thinking string) error {
 	a.ag = &agent.Agent{
 		Asides:          a.interactive, // /btw
 		System:          agent.SystemPrompt(a.cwd, files, a.skills, mode),
+		Folder:          a.cwd,
 		Env:             func() string { return agent.EnvNote(a.cwd) },
 		Notices:         a.env.ShellNotices,
 		Thinking:        thinking,

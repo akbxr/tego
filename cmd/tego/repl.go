@@ -50,6 +50,7 @@ var builtinCommands = []struct{ name, icon, help string }{
 	{"mcp", "⌁", "MCP server status and tool counts; /mcp trust runs the project's"},
 	{"restart", "⟳", "Start tego again on this session: a new binary or config.json applies, the model and settings stay"},
 	{"goal", "◎", "Work toward a condition until a check after each turn finds it holds: /goal <condition>; /goal shows how it goes, /goal clear ends it"},
+	{"remember", "✎", "Add a rule to this project's AGENTS.md: /remember <rule> (-g: for every project); /remember lists the instruction files in force"},
 	{"btw", "◆", "Ask a side question about the session, even while it works: /btw <question>; the answer stays out of the conversation"},
 	{"exit", "×", "Quit (alias /quit, Ctrl+D)"},
 }
@@ -685,6 +686,8 @@ func (a *app) command(line string, done chan<- error) bool {
 		return a.restartCommand()
 	case "btw":
 		a.btwCommand(args, false)
+	case "remember":
+		a.dim("%s", remember(a.cfg.Dir, a.cwd, a.ag, args))
 	case "goal":
 		reply, prompt := a.goalCommand(args)
 		if prompt == "" {

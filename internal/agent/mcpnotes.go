@@ -86,4 +86,5 @@ func (a *Agent) instructedFromHistory(msgs []llm.Message) {
 	a.toolMu.Lock()
 	a.instructed, a.heldNotes = seen, nil
 	a.toolMu.Unlock()
+	a.ruledFromHistory(msgs)
 }

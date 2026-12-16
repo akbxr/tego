@@ -820,7 +820,7 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 	sub = &Agent{
 		depth:    p.depth + 1,
 		Provider: p.Provider, ProviderName: p.ProviderName, Model: p.Model, Thinking: p.Thinking, Fast: p.Fast,
-		System: t.System, Tools: t.subTools(env), Dynamic: dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
+		System: t.System, Folder: p.Folder, Tools: t.subTools(env), Dynamic: dynamic, MCPTools: p.MCPTools, SessionID: p.SessionID + "-" + name,
 		ContextWindow: p.ContextWindow, AutoCompact: true, BackgroundCompact: p.BackgroundCompact, MaxTurns: t.MaxTurns, MaxTime: t.MaxTime, Subagent: true, ToolStat: p.ToolStat,
 		CacheWritePremium: p.CacheWritePremium, Env: p.Env, Plan: p.Plan, MaxOutputTokens: p.MaxOutputTokens,
 		Perms: p.Perms, Approve: p.Approve, Name: name, declined: task.declined, Hooks: p.Hooks,
@@ -853,6 +853,7 @@ func (t *TaskTool) newSub(task taskSpec, def *AgentDef, model taskModel,
 		env = t.Env.At(dir) // its background shells are the session's to see and clean up
 		sub.Tools = t.subTools(env)
 		sub.dir = dir
+		sub.Folder = dir
 		sub.System += "\n\n# Worktree\n" + note
 		finish = fin
 	}

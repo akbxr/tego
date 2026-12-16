@@ -173,6 +173,10 @@ var acpCommands = []acpCommand{
 			}
 			return slashResult{reply: reply}
 		}},
+	{"remember", "Add a rule to this project's AGENTS.md (-g: for every project); alone, lists the instruction files in force", "rule",
+		func(sess *acpSession, _ context.Context, args string) slashResult {
+			return slashResult{reply: remember(sess.srv.cfg.Dir, sess.cwd, sess.ag, args)}
+		}},
 	{"mcp", "MCP server status and tool counts; trust runs the project's untrusted ones", "trust", func(sess *acpSession, _ context.Context, args string) slashResult {
 		var prefix string
 		if args == "trust" {
