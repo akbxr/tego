@@ -255,6 +255,10 @@ type Request struct {
 	// breakpoints put the message breakpoint where that request had it, so
 	// this one reads it exactly and writes nothing new.
 	CachePrefix int
+	// KeepsClass is, for a ClassKeepAlive request, the class of the
+	// requests whose cache it keeps ("" = ClassMain): it goes out as one
+	// of them.
+	KeepsClass string
 }
 
 // ClearPolicy is server-side clearing of old tool results. Reading the

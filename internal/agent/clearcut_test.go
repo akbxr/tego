@@ -24,12 +24,25 @@ type clearingServer struct {
 	turns, rewrites  int
 	last             []bool // which results the previous request cleared
 	cleared          []int  // tool results cleared, per request
+
+	// What the requests cost, in input tokens: a prompt whose cleared set
+	// is the one before's is read at a tenth, another written at write.
+	// fixed* is the same for the first trigger sent, had it been left
+	// alone (as tego did before it held triggers).
+	write                float64
+	cost, fixedCost      float64
+	fixedTrigger         int
+	fixedLast            []bool
+	fixedPasses, prompts int
+	// overcount is how many times their tokens the server takes results
+	// for when it asks whether a pass frees ClearAtLeast (it counts an
+	// image 3 to 10 times over); 0 = 1.
+	overcount int
 }
 
-func (s *clearingServer) Stream(_ context.Context, req *llm.Request, _ func(llm.Event)) (*llm.Message, error) {
-	p := req.ClearToolResults
-	var cut []bool // per clearable result, in order
-	turns := 0
+// cut is which clearable results of req the policy p clears, with trigger
+// in place of its own, and how many assistant turns req has.
+func (s *clearingServer) cut(req *llm.Request, p *llm.ClearPolicy, trigger int) (cut []bool, turns int) {
 	for _, m := range req.Messages {
 		if m.Role == llm.RoleAssistant {
 			turns++
@@ -44,9 +57,9 @@ func (s *clearingServer) Stream(_ context.Context, req *llm.Request, _ func(llm.
 		uncleared := []int{}
 		for i := range cut {
 			uncleared = append(uncleared, i)
-			if len(uncleared) > p.TriggerToolUses {
+			if len(uncleared) > trigger {
 				n := len(uncleared) - p.Keep
-				if n*s.perResult >= p.ClearAtLeast {
+				if n*s.perResult*max(s.overcount, 1) >= p.ClearAtLeast {
 					for _, j := range uncleared[:n] {
 						cut[j] = true
 					}
@@ -55,13 +68,54 @@ func (s *clearingServer) Stream(_ context.Context, req *llm.Request, _ func(llm.
 			}
 		}
 	}
-	n := 0
+	return cut, turns
+}
+
+// changed reports whether a request that clears now does not read the
+// cache of the one before, which cleared last: what is cleared is always
+// the oldest results, so the sets are the same when their sizes are.
+func changed(last, now []bool) bool {
+	return last != nil && count(last) != count(now)
+}
+
+func count(cut []bool) (n int) {
 	for _, c := range cut {
 		if c {
 			n++
 		}
 	}
-	if s.last != nil && !slices.Equal(s.last, cut[:len(s.last)]) {
+	return n
+}
+
+func (s *clearingServer) Stream(_ context.Context, req *llm.Request, _ func(llm.Event)) (*llm.Message, error) {
+	p := req.ClearToolResults
+	trigger := 0
+	if p != nil {
+		trigger = p.TriggerToolUses
+		if s.fixedTrigger == 0 {
+			s.fixedTrigger = trigger
+		}
+	}
+	cut, turns := s.cut(req, p, trigger)
+	n := count(cut)
+	size := func(cleared int) float64 {
+		return float64(20_000 + len(cut)*s.perResult + turns*s.other - cleared*s.perResult)
+	}
+	price := func(last, now []bool) float64 {
+		if changed(last, now) {
+			return max(s.write, 1.25)
+		}
+		return 0.1
+	}
+	s.cost += size(n) * price(s.last, cut)
+	fixed, _ := s.cut(req, p, s.fixedTrigger)
+	s.fixedCost += size(count(fixed)) * price(s.fixedLast, fixed)
+	if changed(s.fixedLast, fixed) {
+		s.fixedPasses++
+	}
+	s.fixedLast = fixed
+	s.prompts++
+	if changed(s.last, cut) {
 		s.rewrites++
 	}
 	s.last, s.cleared = cut, append(s.cleared, n)
@@ -112,10 +166,12 @@ func TestClearingRewritesTheCacheOnlyOnPasses(t *testing.T) {
 			passes++
 		}
 	}
-	// ~300 tool calls of 1.5k each and 2.5k of other content per turn:
-	// past 200k after ~50 turns, then a pass each time the uncleared tool
-	// uses double.
-	if passes == 0 || passes > 4 || s.rewrites != passes {
+	// ~300 tool calls and 2.5k of other content per turn: past 200k after
+	// ~50 turns. The server takes each result for 1.5k tokens where the
+	// history has a few, so the passes free little and are put off until
+	// the tool uses have doubled (54, 108 and 216 cleared; the first
+	// trigger left alone passed every 54).
+	if passes != 3 || s.fixedPasses != 4 || s.rewrites != passes {
 		t.Fatalf("%d passes, %d cache rewrites in %d requests: %v", passes, s.rewrites, len(s.cleared), s.cleared)
 	}
 	if last := a.Messages[len(a.Messages)-1]; last.ClearTrigger == 0 {

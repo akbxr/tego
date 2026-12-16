@@ -45,6 +45,7 @@ type Pool struct {
 	current  int                  // fallback: account in use; also the last account used
 	rr       int                  // round-robin cursor
 	sessions map[string]int       // session -> account for the turn in progress
+	asking   map[string]int       // session -> account its request in flight was sent to
 	cut      map[string]int       // session -> account whose response was cut off mid-stream: its retry goes there
 	lastUse  map[string]time.Time // session -> its last answered request
 	told     string               // expiring: the account last picked or said, so concurrent requests say it once
@@ -237,7 +238,7 @@ func NewPool(name, strategy string, members []PoolMember) *Pool {
 	if strategy != StrategyRoundRobin && strategy != StrategyExpiring {
 		strategy = StrategyFallback
 	}
-	p := &Pool{name: name, strategy: strategy, sessions: map[string]int{}, cut: map[string]int{}, lastUse: map[string]time.Time{}, now: wallNow}
+	p := &Pool{name: name, strategy: strategy, sessions: map[string]int{}, asking: map[string]int{}, cut: map[string]int{}, lastUse: map[string]time.Time{}, now: wallNow}
 	for _, m := range members {
 		p.members = append(p.members, &poolMember{PoolMember: m})
 	}
@@ -389,11 +390,15 @@ func (p *Pool) CanPrewarm(model string) bool {
 	return len(p.members) > 0 && CanPrewarm(p.members[0].Provider, model)
 }
 
-// Prewarm goes to the account the session's last turn used, as the cache
-// it keeps is that account's; there is no switching on a limit.
+// Prewarm goes to the account the session's request in flight was sent
+// to, or its last turn used, as the cache it keeps is that account's;
+// there is no switching on a limit.
 func (p *Pool) Prewarm(ctx context.Context, req *Request) (Usage, error) {
 	p.mu.Lock()
-	i, ok := p.sessions[req.SessionID]
+	i, ok := p.asking[req.SessionID]
+	if !ok {
+		i, ok = p.sessions[req.SessionID]
+	}
 	if !ok {
 		i = p.current
 	}
@@ -429,6 +434,11 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 	if note != "" && p.OnSwitch != nil {
 		p.OnSwitch(note)
 	}
+	defer func() { // answered, sessions has the account
+		p.mu.Lock()
+		delete(p.asking, req.SessionID)
+		p.mu.Unlock()
+	}()
 	n := len(p.members)
 	if n > 1 {
 		// Limits switch accounts; a single account waits them out itself.
@@ -462,6 +472,9 @@ func (p *Pool) Stream(ctx context.Context, req *Request, onEvent func(Event)) (*
 				p.OnSwitch(fmt.Sprintf("%s: %s isn't offered on %s; using %s", p.name, req.Model, strings.Join(missing, ", "), m.Label))
 			}
 		}
+		p.mu.Lock()
+		p.asking[req.SessionID] = i
+		p.mu.Unlock()
 		msg, err = m.Provider.Stream(ctx, req, func(e Event) {
 			emitted = true
 			note()

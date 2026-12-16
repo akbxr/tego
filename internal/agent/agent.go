@@ -161,6 +161,13 @@ type Agent struct {
 	ctxRewrite, ctxRewriteAt int
 	cleared                  int // tool results the provider reported cleared (server-side editing)
 	clearUses                int // tool_uses trigger of server-side clearing, 0 = not yet (serveredit.go)
+	// clearHeld: a pass freed little, and the next are put off. clearBase is
+	// the trigger the first pass was started with: later passes come no
+	// sooner than they would have with it. clearCarry is what the results
+	// a pass would clear have cost in cache reads since the last.
+	clearHeld  bool
+	clearBase  int
+	clearCarry float64
 	// cutCall is the id of the tool call the output token limit cut off in
 	// the batch being run ("" if none): it is answered without running.
 	cutCall string
@@ -181,6 +188,12 @@ type Agent struct {
 	clock func() time.Time // tests; nil = time.Now
 	stuck stuckState
 	stop  stopState
+
+	// warm keeps the cache of the request in flight through a long reply
+	// or tool (cachehold.go); warmOff: not in this run any more.
+	warm    *cacheHold
+	warmOff bool
+	after   func(time.Duration) <-chan time.Time // tests; nil = time.After
 
 	cp            checkpointState
 	pendingRewind *rewindReq // set by the rewind tool, applied after the tool batch
@@ -407,7 +420,10 @@ func (a *Agent) loop(ctx context.Context) error {
 	}
 	a.keepAliveReport()
 	limit := a.startTimeLimit()
+	a.warmOff = false
+	defer a.releaseCache()
 	for turn := 1; ; turn++ {
+		a.releaseCache() // of the request before: this one reads its cache itself
 		if a.MaxTurns > 0 && turn > a.MaxTurns {
 			return fmt.Errorf("stopped after %d turns", a.MaxTurns)
 		}
@@ -493,6 +509,8 @@ func (a *Agent) loop(ctx context.Context) error {
 		sent, prev, idle := a.noteSent(req), a.sent, a.now().Sub(a.lastReply)
 		req.Messages = a.mediaBudget(a.audioAsText(ctx, a.videoAsFrames(ctx, req.Messages)), true)
 		a.noteAside(req)
+		// Until the next request: a reply or a tool may outlast the cache.
+		a.holdCache(ctx, req, a.now())
 		msg, err := a.stream(ctx, req)
 		if err == nil && req.ClearToolResults != nil {
 			msg.ClearTrigger = req.ClearToolResults.TriggerToolUses

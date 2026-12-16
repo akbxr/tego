@@ -357,7 +357,7 @@ func (a *Agent) installSummary(summary, how string, cut int) {
 	a.sent = sentRequest{}
 	// Indices into the old history are meaningless now.
 	a.cp, a.pendingRewind, a.elideFloor, a.cleared, a.clearMark = checkpointState{}, nil, 0, 0, 0
-	a.clearUses = 0
+	a.clearUses, a.clearBase, a.clearCarry, a.clearHeld = 0, 0, 0, false
 	a.ctxRewrite, a.ctxRewriteAt = 0, 0
 	a.LastCtx = a.EstimateContext()
 	if err := a.Session.Compacted(next); err != nil {

@@ -119,9 +119,14 @@ func (p *anthropicProvider) Prewarm(ctx context.Context, req *Request) (Usage, e
 	start := time.Now()
 	var t *ccTurn
 	if p.oauth != nil {
-		// As the main requests: their prompt count and id, which the
-		// placeholder prompt must not change.
-		t = p.turn(ctx, p.sessionID(req), ClassMain, req.Messages[:req.CachePrefix])
+		// As the requests whose cache it keeps (a subagent's as a
+		// subagent's): their prompt count and id, which the placeholder
+		// prompt must not change.
+		class := ClassMain
+		if req.KeepsClass == ClassSubagent {
+			class = ClassSubagent
+		}
+		t = p.turn(ctx, p.sessionID(req), class, req.Messages[:req.CachePrefix])
 	}
 	fast := p.fastFor(req)
 	resp, err := p.send(ctx, t, fast, func(version string) ([]byte, error) { return p.buildBodySpeed(req, version, t, fast) })
