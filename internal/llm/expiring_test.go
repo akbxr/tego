@@ -287,6 +287,53 @@ func TestExpiringCountsTheModelsOwnGroup(t *testing.T) {
 
 // Without limits to read (API keys, the endpoint failing) it acts as
 // fallback, and a limited account still hands over to the next.
+// A session's title goes out with its first prompt, on another model and so
+// by other limits: here Haiku by the week every model shares (budi loses
+// the most of it), the Fable prompt by Fable's week (kipli). Each goes to
+// its account, and one line names the prompt's. A subagent's line says
+// what it is for.
+func TestExpiringSaysThePromptsAccountOnly(t *testing.T) {
+	info, budi, kipli := &fakeAccount{name: "info"}, &fakeAccount{name: "budi"}, &fakeAccount{name: "kipli"}
+	ep := newExpiringPool(t, info, budi, kipli)
+	weeks := func(name string, all, fable float64, resetsIn time.Duration) {
+		r := usageOf(ep.now, all, resetsIn, 0.1)
+		r.Limits = append(r.Limits, UsageLimit{Label: "Claude 7 Day (Fable)", Tier: "Fable", Window: "7d", Used: fable, ResetsAt: ep.now.Add(resetsIn)})
+		ep.set(name, r)
+	}
+	weeks("info", 0.01, 0.01, 86*time.Hour)
+	weeks("budi", 0.59, 0.83, 11*time.Hour+45*time.Minute)
+	weeks("kipli", 0.28, 0.55, 30*time.Hour)
+	var notes []string
+	ep.OnSwitch = func(s string) { notes = append(notes, s) }
+	of := func(model, session, class string) *Request {
+		r := prompt(session)
+		r.Model, r.Class = model, class
+		return r
+	}
+	if got := answer(t, ep.Pool, of("claude-haiku-5-5", "", ClassAuxiliary)); got != "budi" {
+		t.Fatalf("the title was answered by %q, want budi", got)
+	}
+	if got := answer(t, ep.Pool, of("claude-fable-5-2", "s1", ClassMain)); got != "kipli" {
+		t.Fatalf("the prompt was answered by %q, want kipli", got)
+	}
+	if len(notes) != 1 || notes[0] != "fake: using kipli, 45% of the week left, resets in 1d6h" {
+		t.Fatalf("notes %q", notes)
+	}
+	// The other way round: the title after the prompt says nothing either,
+	// and does not make the next prompt's line go unsaid.
+	notes = nil
+	answer(t, ep.Pool, of("claude-haiku-5-5", "", ClassAuxiliary))
+	if len(notes) != 0 {
+		t.Fatalf("a title said %q", notes)
+	}
+	if got := answer(t, ep.Pool, of("claude-opus-5-5", "s1-sub", ClassSubagent)); got != "budi" {
+		t.Fatalf("the subagent was answered by %q, want budi", got)
+	}
+	if len(notes) != 1 || notes[0] != "fake: using budi for a subagent on claude-opus-5-5, 41% of the week left, resets in 11h45m" {
+		t.Fatalf("notes %q", notes)
+	}
+}
+
 func TestExpiringWithoutLimits(t *testing.T) {
 	a := &fakeAccount{name: "a", err: &APIError{Status: 429, RetryAfter: time.Hour}}
 	b := &fakeAccount{name: "b"}

@@ -143,15 +143,27 @@ func (p *Pool) expiringPick(req *Request, newTurn bool) (int, string) {
 		return from, ""
 	}
 	best, bestQuota := rank[0].i, rank[0].q
-	// A session's first prompt and its title go out together, both
-	// moving from the account last used: one line says so.
 	label := p.members[best].Label
-	if best == from || label == p.told {
+	// A title or a check goes by its own model's limits, so often to
+	// another account than the prompt it goes out with (Haiku by the week
+	// every model shares, a Fable prompt by Fable's): said, it read as the
+	// session being on two accounts. The line is for the prompt.
+	if req.Class == ClassAuxiliary || req.Class == ClassKeepAlive {
+		return best, ""
+	}
+	// No news: the session's own account again, or the one last said. (Not
+	// "the account last used": a title may have been the last to use one.)
+	if had && best == prev || label == p.told || p.told == "" && best == from {
 		p.told = label
 		return best, ""
 	}
 	p.told = label
-	return best, fmt.Sprintf("%s: using %s, %s", p.name, label, bestQuota.String(now))
+	what := ""
+	if req.Class == ClassSubagent {
+		// Its model's limits, which may not be the session's.
+		what = " for a subagent on " + req.Model
+	}
+	return best, fmt.Sprintf("%s: using %s%s, %s", p.name, label, what, bestQuota.String(now))
 }
 
 // cacheWarm reports whether req's session made a request within the
