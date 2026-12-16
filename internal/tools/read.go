@@ -35,14 +35,15 @@ func (t *readTool) ReadOnly() bool { return true }
 func (t *readTool) Def() llm.Tool {
 	return llm.Tool{
 		Name:        "read",
-		Description: "Read a file (lines prefixed with 1-based line numbers), view an image file (png/jpeg/gif/webp) or a video (mp4/mov/webm/mkv/…: the video itself with its sound when you take video, else frames with their timestamps), hear an audio file (mp3/wav/m4a/ogg/flac/…: the sound itself when you take audio, else a transcript with timestamps), list a directory, or fetch an http(s) URL as readable text. For large files use offset/limit; for part of a video or audio file, start/end.",
+		Description: "Read a file (lines prefixed with 1-based line numbers), view an image file (png/jpeg/gif/webp) or a video (mp4/mov/webm/mkv/…: the video itself with its sound when you take video, else frames with their timestamps), hear an audio file (mp3/wav/m4a/ogg/flac/…: the sound itself when you take audio, else a transcript with timestamps), list a directory, or fetch an http(s) URL as readable text (a link to a video, such as YouTube or TikTok, is watched as a video file is). For large files use offset/limit; for part of a video or audio file, start/end.",
 		Schema: schema(`{"type":"object","properties":{` +
 			`"path":{"type":"string","description":"File or directory path, or http(s) URL"},` +
 			`"offset":{"type":"integer","description":"1-based start line"},` +
 			`"limit":{"type":"integer","description":"Max lines (default 2000)"},` +
 			`"start":{"type":"number","description":"Video or audio: seconds to start at (default 0)"},` +
 			`"end":{"type":"number","description":"Video or audio: seconds to end at (default: the end)"},` +
-			`"frames":{"type":"integer","description":"Video: take this many frames, spread evenly, instead of the video itself (default 6-16 by length, max 48)"}},` +
+			`"frames":{"type":"integer","description":"Video: take this many frames, spread evenly, instead of the video itself (default 6-16 by length, max 48)"},` +
+			`"video":{"type":"boolean","description":"URL: true watches the video a page plays (a post on X, Reddit, Instagram) instead of reading its text; false reads a video site's page as text"}},` +
 			`"required":["path"]}`),
 	}
 }
@@ -68,6 +69,7 @@ func (t *readTool) read(ctx context.Context, input json.RawMessage) (string, []l
 		Start  float64 `json:"start"`
 		End    float64 `json:"end"`
 		Frames int     `json:"frames"`
+		Video  *bool   `json:"video"`
 	}
 	if err := decode(input, &in); err != nil {
 		return "", nil, err
@@ -76,6 +78,19 @@ func (t *readTool) read(ctx context.Context, input json.RawMessage) (string, []l
 		return "", nil, errors.New("path is required")
 	}
 	if strings.HasPrefix(in.Path, "http://") || strings.HasPrefix(in.Path, "https://") {
+		asked := in.Video != nil && *in.Video
+		if asked || in.Video == nil && videoLink(in.Path) {
+			text, blocks, err := t.readLink(ctx, in.Path, video.Options{Start: in.Start, End: in.End, Frames: in.Frames})
+			if asked || !errors.Is(err, errNoYtDLP) && !errors.Is(err, video.ErrNoFFmpeg) {
+				return text, blocks, err
+			}
+			// Nothing to download or watch it with: the page's text, and why.
+			text, blocks, perr := readURL(ctx, in.Path, in.Offset, in.Limit)
+			if perr != nil {
+				return "", nil, err
+			}
+			return text + "\n\n[This is the page's text, not the video: " + err.Error() + "]", blocks, nil
+		}
 		return readURL(ctx, in.Path, in.Offset, in.Limit)
 	}
 	p := t.env.abs(in.Path)
