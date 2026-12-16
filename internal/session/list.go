@@ -2,9 +2,10 @@ package session
 
 // Listing sessions shows of each file its title (or first prompt) and its
 // message count, which only reading the file tells. What was read is kept
-// while the file's size and modification time stay the same: the /resume
-// picker lists again after every sort, tab, rename and delete, and reads
-// only the files that changed. Find and Latest go by the file names (a
+// while the file's size and modification time stay the same, in the
+// process and on disk (listcache.go): the /resume picker lists again after
+// every sort, tab, rename and delete, and reads only the files that
+// changed, and so does the next tego. Find and Latest go by the file names (a
 // session's id is its file's name), and read only the files they could
 // return.
 
@@ -61,7 +62,9 @@ func List(base, cwd string) ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	loadSummaries(base)
 	out := withMessages(files, summarize(files, []string{dir}))
+	saveSummaries(base)
 	sortNewest(out)
 	return out, nil
 }
@@ -72,6 +75,7 @@ func ListAll(base string) ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	loadSummaries(base)
 	var files []Info
 	var whole []string
 	for _, d := range dirs {
@@ -84,6 +88,7 @@ func ListAll(base string) ([]Info, error) {
 	}
 	out := withMessages(files, summarize(files, whole))
 	forgetProjectsGone(filepath.Join(base, "sessions"), dirs)
+	saveSummaries(base)
 	sortNewest(out)
 	return out, nil
 }
@@ -99,6 +104,8 @@ func Find(base, cwd, ref string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	loadSummaries(base)
+	defer saveSummaries(base)
 	hits := withMessages(files, summarize(files, nil))
 	if len(hits) == 0 { // ids are timestamps: one from another project is just as unique
 		dirs, err := projectDirs(base)
@@ -130,6 +137,8 @@ func Latest(base, cwd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	loadSummaries(base)
+	defer saveSummaries(base)
 	sortNewest(files)
 	for _, f := range files {
 		if summarize([]Info{f}, nil)[0].count > 0 {
@@ -218,7 +227,9 @@ func summarize(files []Info, whole []string) []summary {
 	})
 	summaries.Lock()
 	defer summaries.Unlock()
+	had := make(map[string]int, len(whole))
 	for _, d := range whole {
+		had[d] = len(summaries.dirs[d])
 		delete(summaries.dirs, d)
 	}
 	for i, f := range files {
@@ -232,6 +243,20 @@ func summarize(files []Info, whole []string) []summary {
 			summaries.dirs[dir] = m
 		}
 		m[filepath.Base(f.Path)] = cachedSummary{size: f.Size, mod: f.Modified.UnixNano(), sum: sums[i]}
+	}
+	// What the copy on disk lacks, or has too much of (listcache.go).
+	for _, i := range todo {
+		if read[i] {
+			listCache.dirty[filepath.Dir(filepath.Dir(files[i].Path))] = true
+		}
+	}
+	for d, n := range had {
+		if len(summaries.dirs[d]) != n {
+			listCache.dirty[filepath.Dir(d)] = true
+		}
+		if summaries.dirs[d] == nil {
+			summaries.dirs[d] = map[string]cachedSummary{} // listed, and empty
+		}
 	}
 	return sums
 }
@@ -248,6 +273,7 @@ func forgetProjectsGone(root string, dirs []string) {
 	for d := range summaries.dirs {
 		if filepath.Dir(d) == root && !keep[d] {
 			delete(summaries.dirs, d)
+			listCache.dirty[root] = true
 		}
 	}
 }
