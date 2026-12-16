@@ -22,6 +22,7 @@ type ServerConfig struct {
 	Cwd      string
 	URL      string
 	Headers  map[string]string
+	OAuth    OAuthConfig // the client to sign in as, for a server with a login (oauth.go)
 	Disabled bool
 	// KeepAlive keeps a stdio server running for the whole session: not
 	// started on demand, never stopped when idle (one holding state, such
@@ -44,6 +45,7 @@ type rawServer struct {
 	Cwd      string            `json:"cwd"`
 	URL      string            `json:"url"`
 	Headers  map[string]string `json:"headers"`
+	OAuth    OAuthConfig       `json:"oauth"`
 	Disabled *bool             `json:"disabled"`
 	Enabled  *bool             `json:"enabled"`
 	Keep     bool              `json:"keepAlive"`
@@ -162,6 +164,7 @@ func loadFile(path string, project bool) ([]ServerConfig, error) {
 		}
 		c.Env = expandMap(r.Env)
 		c.Headers = expandMap(r.Headers)
+		c.OAuth = OAuthConfig{ClientID: expandEnv(r.OAuth.ClientID), ClientSecret: expandEnv(r.OAuth.ClientSecret), Scope: r.OAuth.Scope}
 		out = append(out, c)
 	}
 	return out, nil

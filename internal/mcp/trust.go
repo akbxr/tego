@@ -21,6 +21,19 @@ type trust map[string]string // config file's key -> sha256 of its content
 
 func trustFile(home string) string { return filepath.Join(home, "trusted-mcp.json") }
 
+// Trusted reports whether cfg may run: the user's own, or a project's whose
+// config file is trusted in home as it is now.
+func Trusted(home string, cfg ServerConfig) bool {
+	if !cfg.Project {
+		return true
+	}
+	digest := cfg.digest
+	if digest == "" {
+		digest = fileDigest(cfg.Source)
+	}
+	return loadTrust(home).has(cfg.Source, digest)
+}
+
 // loadTrust reads home's trusted configs; none without a home.
 func loadTrust(home string) trust {
 	t := trust{}

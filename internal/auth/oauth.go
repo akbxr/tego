@@ -348,6 +348,9 @@ func parsePasted(s string) (code, state string) {
 	return s, ""
 }
 
+// OpenBrowser shows u in the user's browser.
+func OpenBrowser(u string) { openBrowser(u) }
+
 // openBrowser shows u in the user's browser (a variable for tests).
 var openBrowser = func(u string) {
 	var cmd *exec.Cmd

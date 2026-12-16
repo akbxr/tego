@@ -86,6 +86,7 @@ Usage:
   tego logout <provider>
   tego usage                      subscription limits of every logged-in account
   tego slim [-n] [session…]       session files without what nothing reads any more (-n: only say)
+  tego mcp [login|logout <name>]  the configured MCP servers; sign in to a remote one in the browser
   tego acp                        Agent Client Protocol agent on stdio, for editors (Zed, JetBrains, Neovim…)
   tego stats [-r 7d] [-j]         usage statistics in the terminal (-j: JSON)
   tego stats serve                usage dashboard in the browser
@@ -253,6 +254,8 @@ func run() error {
 			return cmdTrust(cfg.Dir, args[1:])
 		case "slim":
 			return cmdSlim(cfg, args[1:])
+		case "mcp":
+			return cmdMCP(cfg, args[1:])
 		case "usage":
 			start := time.Now()
 			all := fetchUsage(context.Background(), cfg, store)
@@ -661,6 +664,7 @@ type app struct {
 	icons    iconSet // status line and image tokens
 
 	mcp       *mcp.Manager
+	mcpSignIn atomic.Pointer[context.CancelFunc] // the /mcp login under way, to cancel it
 	mcpWaited bool
 	ext       *ext.Manager // nil: no extensions
 	extMsgs   chan string  // prompts extensions send (sendMessage), taken by the REPL

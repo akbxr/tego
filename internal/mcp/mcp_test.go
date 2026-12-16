@@ -400,7 +400,7 @@ func TestStreamableHTTP(t *testing.T) {
 	if st[0].State != StateConnected || st[0].Transport != "http" || st[0].Tools != 1 {
 		t.Fatalf("status: %+v", st[0])
 	}
-	if st[1].State != StateFailed || !strings.Contains(st[1].Err, "unauthorized") {
+	if st[1].State != StateFailed || !strings.Contains(st[1].Err, "needs a login: /mcp login noauth") {
 		t.Fatalf("noauth status: %+v", st[1])
 	}
 	tool := toolMap(m)["mcp__h__hello"]

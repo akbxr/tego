@@ -27,7 +27,7 @@ type statusError struct {
 func (e *statusError) Error() string {
 	switch e.code {
 	case http.StatusUnauthorized:
-		return "unauthorized (HTTP 401): the server requires authentication; set \"headers\" in mcp.json (e.g. \"Authorization\": \"Bearer ${TOKEN}\")"
+		return "unauthorized (HTTP 401): the server requires a login (/mcp login <name>, or tego mcp login <name>), or \"headers\" in mcp.json (e.g. \"Authorization\": \"Bearer ${TOKEN}\")"
 	case http.StatusForbidden:
 		return "forbidden (HTTP 403): check the credentials in \"headers\"" + bodySuffix(e.body)
 	}
@@ -80,6 +80,10 @@ type httpTransport struct {
 	session string
 	version string
 	modern  bool // 2026-07-28: no session, each request says what it is in headers
+	// token is the login's access token (oauth.go), sent as the bearer; ""
+	// without a login. renew gives another for one the server refused.
+	token string
+	renew func(ctx context.Context, stale string) string
 }
 
 func newHTTPTransport(c *conn, cfg ServerConfig) *httpTransport {
@@ -106,6 +110,9 @@ func (t *httpTransport) isModern() bool {
 func (t *httpTransport) sessionHeaders(req *http.Request) {
 	setHeaders(req, t.headers)
 	t.mu.Lock()
+	if t.token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
 	if t.modern {
 		req.Header.Set("MCP-Protocol-Version", modernVersion)
 		t.mu.Unlock()
@@ -120,7 +127,28 @@ func (t *httpTransport) sessionHeaders(req *http.Request) {
 	t.mu.Unlock()
 }
 
+// send posts msg; a login's token the server refuses is renewed once, and
+// msg sent again.
 func (t *httpTransport) send(ctx context.Context, msg []byte, id int64) error {
+	err := t.post(ctx, msg, id)
+	var se *statusError
+	if t.renew == nil || !errors.As(err, &se) || se.code != http.StatusUnauthorized {
+		return err
+	}
+	t.mu.Lock()
+	stale := t.token
+	t.mu.Unlock()
+	fresh := t.renew(ctx, stale)
+	if fresh == "" || fresh == stale {
+		return err
+	}
+	t.mu.Lock()
+	t.token = fresh
+	t.mu.Unlock()
+	return t.post(ctx, msg, id)
+}
+
+func (t *httpTransport) post(ctx context.Context, msg []byte, id int64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(msg))
 	if err != nil {
 		return err

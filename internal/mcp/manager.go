@@ -322,6 +322,13 @@ func (s *server) connect(ctx context.Context) {
 	}
 	if err != nil {
 		s.state, s.err = StateFailed, err.Error()
+		var se *statusError
+		if errors.As(err, &se) && se.code == 401 {
+			s.err = fmt.Sprintf("needs a login: /mcp login %s (or \"headers\" in mcp.json)", s.cfg.Name)
+			if LoggedIn(s.m.home, s.cfg) {
+				s.err = fmt.Sprintf("the server refused the login kept for it: /mcp login %s signs in again", s.cfg.Name)
+			}
+		}
 		s.mu.Unlock()
 		if c != nil {
 			c.close()
@@ -422,15 +429,99 @@ func (s *server) start(ctx context.Context, kind string) (*conn, error) {
 		if s.cfg.URL == "" {
 			return nil, errors.New("no url configured")
 		}
+		// A login kept for the server (oauth.go) goes as the bearer, unless
+		// mcp.json sets one itself.
+		cfg, token := s.cfg, ""
+		if !hasHeader(cfg.Headers, "Authorization") {
+			t, err := bearer(ctx, s.m.home, cfg.URL, "")
+			if err != nil {
+				return nil, fmt.Errorf("%w: /mcp login %s signs in again", err, cfg.Name)
+			}
+			token = t
+		}
 		if kind == "http" {
-			newHTTPTransport(c, s.cfg)
-		} else if _, err := dialSSE(ctx, c, s.cfg); err != nil {
-			return nil, err
+			t := newHTTPTransport(c, cfg)
+			if token != "" {
+				t.token = token
+				t.renew = func(ctx context.Context, stale string) string {
+					fresh, _ := bearer(ctx, s.m.home, cfg.URL, stale)
+					return fresh
+				}
+			}
+		} else {
+			if token != "" {
+				cfg.Headers = withHeader(cfg.Headers, "Authorization", "Bearer "+token)
+			}
+			if _, err := dialSSE(ctx, c, cfg); err != nil {
+				return nil, err
+			}
 		}
 	default:
 		return nil, fmt.Errorf("unknown transport type %q", kind)
 	}
 	return c, nil
+}
+
+func hasHeader(h map[string]string, name string) bool {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// withHeader is a copy of h with name set.
+func withHeader(h map[string]string, name, value string) map[string]string {
+	out := make(map[string]string, len(h)+1)
+	for k, v := range h {
+		out[k] = v
+	}
+	out[name] = value
+	return out
+}
+
+// Server is the config of the server called name.
+func (m *Manager) Server(name string) (ServerConfig, bool) {
+	if m == nil {
+		return ServerConfig{}, false
+	}
+	for _, s := range m.servers {
+		if s.cfg.Name == name {
+			return s.cfg, true
+		}
+	}
+	return ServerConfig{}, false
+}
+
+// Reconnect connects the server called name anew (after a login or a
+// logout); Wait waits for it. False when there is none, or it may not run
+// (disabled, not trusted).
+func (m *Manager) Reconnect(name string) bool {
+	if m == nil {
+		return false
+	}
+	for _, s := range m.servers {
+		if s.cfg.Name != name {
+			continue
+		}
+		s.mu.Lock()
+		if s.closed || s.state == StateDisabled || s.state == StateUntrusted || s.state == StateConnecting {
+			connecting := s.state == StateConnecting
+			s.mu.Unlock()
+			return connecting
+		}
+		old := s.conn
+		s.conn, s.list, s.state, s.err = nil, nil, StateConnecting, ""
+		s.mu.Unlock()
+		if old != nil {
+			old.close()
+		}
+		m.rebuild()
+		m.launch(s)
+		return true
+	}
+	return false
 }
 
 func timeoutErr(parent context.Context, err error) error {
