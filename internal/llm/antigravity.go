@@ -534,20 +534,36 @@ var (
 	agLevelFlashRe = regexp.MustCompile(`^gemini-(\d+)\.(\d+)-flash$`)
 	agGeminiVerRe  = regexp.MustCompile(`^gemini-(\d+)`)
 	agNamedRe      = regexp.MustCompile(`^gemini-(\d+)-[a-z]+$`) // gemini-4-neon
+	agWordRe       = regexp.MustCompile(`^gemini-([a-z]+)`)      // gemini-helium, gemini-helium-tiered-high
 )
 
 // Gemini 4 models served with an -xhigh variant besides -low, -medium and
-// -high (fetchAvailableModels, November 2026).
-var agXHighModels = map[string]bool{"gemini-4-neon": true, "gemini-4-hydrogen": true}
+// -high (fetchAvailableModels, November and December 2026).
+var agXHighModels = map[string]bool{"gemini-4-neon": true, "gemini-4-hydrogen": true, "gemini-helium": true}
 
 // Output caps of the Gemini 4 models whose catalog entry says more than
 // the 64k default.
-var agNamedMaxOut = map[string]int{"gemini-4-neon": 262144, "gemini-4-hydrogen": 262144, "gemini-4-carbon": 262144}
+var agNamedMaxOut = map[string]int{"gemini-4-neon": 262144, "gemini-4-hydrogen": 262144, "gemini-4-carbon": 262144, "gemini-helium": 262144}
+
+// agOldWords are the words of the Gemini ids from before the models named
+// by a word alone: gemini-pro is not one of those.
+var agOldWords = map[string]bool{"pro": true, "flash": true, "ultra": true, "nano": true, "exp": true, "embedding": true}
+
+// agWordModel reports a Gemini id named by a word without a version
+// (gemini-helium, December 2026), which is of the Gemini 4 generation or
+// later: it takes video and sound, and thinks by level.
+func agWordModel(id string) bool {
+	m := agWordRe.FindStringSubmatch(id)
+	return m != nil && !agOldWords[m[1]]
+}
 
 // namedLevelModel reports the Gemini 4+ models named by a word
-// (gemini-4-neon), which Antigravity serves as one model id per effort:
-// gemini-4-neon-low … -xhigh.
+// (gemini-4-neon, gemini-helium), which Antigravity serves as one model id
+// per effort: gemini-4-neon-low … -xhigh.
 func namedLevelModel(id string) bool {
+	if m := agWordRe.FindStringSubmatch(id); m != nil && m[0] == id {
+		return !agOldWords[m[1]]
+	}
 	if !agNamedRe.MatchString(id) {
 		return false
 	}
@@ -588,6 +604,8 @@ func resolveAntigravityModel(model, thinking string, maxTokens int) agTarget {
 	geminiMajor := 0
 	if m := agGeminiVerRe.FindStringSubmatch(id); m != nil {
 		geminiMajor, _ = strconv.Atoi(m[1])
+	} else if agWordModel(id) {
+		geminiMajor = 4
 	}
 	t.gemini3 = geminiMajor >= 3
 	t.video = geminiMajor >= 2
@@ -595,13 +613,15 @@ func resolveAntigravityModel(model, thinking string, maxTokens int) agTarget {
 
 	switch {
 	case agLevelFlashRe.MatchString(id) && flashLevelModel(id):
-		// gemini-3.6+-flash: each effort is its own model id; thinking off
-		// falls back to the lowest effort.
+		// gemini-3.6+-flash: one model id, -tiered, whose effort is the
+		// thinking level (the ids per effort, -low to -high, answer 404
+		// since December 2026). It has no level below LOW, so thinking off
+		// runs that.
 		eff := thinking
 		if !on {
 			eff = ThinkingLow
 		}
-		t.wire = model + "-" + eff
+		t.wire = id + "-tiered"
 		if b, ok := agFlashBudgets[eff]; ok {
 			budget = b
 		} else {

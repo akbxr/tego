@@ -64,7 +64,7 @@ func TestAntigravityBodyGemini(t *testing.T) {
 		Tools:    []Tool{{Name: "read", Description: "Read a file", Schema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)}},
 	}
 	v := agBuild(t, req)
-	if v["project"] != "proj-1" || v["model"] != "gemini-3.8-flash-medium" || v["userAgent"] != "antigravity" || v["requestType"] != "agent" {
+	if v["project"] != "proj-1" || v["model"] != "gemini-3.8-flash-tiered" || v["userAgent"] != "antigravity" || v["requestType"] != "agent" {
 		t.Fatalf("envelope = %s", jsonOf(v))
 	}
 	if id, _ := v["requestId"].(string); !strings.HasPrefix(id, "agent/") || !strings.HasSuffix(id, "/2") {
@@ -163,9 +163,11 @@ func TestResolveAntigravityModel(t *testing.T) {
 		model, thinking, wire, thinkingCfg string
 		maxOut                             int
 	}{
-		{"gemini-3.8-flash", ThinkingOff, "gemini-3.8-flash-low", `{"includeThoughts":true,"thinkingBudget":1000}`, 65536},
-		{"gemini-3.8-flash", ThinkingMedium, "gemini-3.8-flash-medium", `{"includeThoughts":true,"thinkingBudget":4000}`, 65536},
-		{"gemini-3.8-flash", ThinkingHigh, "gemini-3.8-flash-high", `{"includeThoughts":true,"thinkingLevel":"HIGH"}`, 65536},
+		// One id for every effort since December 2026 (-low, -medium and
+		// -high answer 404); it refuses the MINIMAL level.
+		{"gemini-3.8-flash", ThinkingOff, "gemini-3.8-flash-tiered", `{"includeThoughts":true,"thinkingBudget":1000}`, 65536},
+		{"gemini-3.8-flash", ThinkingMedium, "gemini-3.8-flash-tiered", `{"includeThoughts":true,"thinkingBudget":4000}`, 65536},
+		{"Gemini-3.8-Flash", ThinkingHigh, "gemini-3.8-flash-tiered", `{"includeThoughts":true,"thinkingLevel":"HIGH"}`, 65536},
 		{"gemini-3.5-flash", ThinkingOff, "gemini-3.5-flash-extra-low", `{"includeThoughts":false,"thinkingBudget":0}`, 65536},
 		{"gemini-3.5-flash", ThinkingMedium, "gemini-3.5-flash-low", `{"includeThoughts":true,"thinkingBudget":4000}`, 65536},
 		{"gemini-3.5-flash", ThinkingHigh, "gemini-3-flash-agent", `{"includeThoughts":true,"thinkingBudget":10000}`, 65536},
@@ -184,6 +186,11 @@ func TestResolveAntigravityModel(t *testing.T) {
 		{"gemini-4-hydrogen", ThinkingMax, "gemini-4-hydrogen-xhigh", `{"includeThoughts":true}`, 262144},
 		{"gemini-4-carbon", ThinkingXHigh, "gemini-4-carbon-high", `{"includeThoughts":true}`, 262144},
 		{"gemini-4-argon", ThinkingHigh, "gemini-4-argon-high", `{"includeThoughts":true}`, 65536},
+		// Named by a word alone.
+		{"gemini-helium", ThinkingOff, "gemini-helium-low", `{"includeThoughts":true}`, 262144},
+		{"gemini-helium", ThinkingHigh, "gemini-helium-high", `{"includeThoughts":true}`, 262144},
+		{"Gemini-Helium", ThinkingMax, "gemini-helium-xhigh", `{"includeThoughts":true}`, 262144},
+		{"gemini-lithium", ThinkingXHigh, "gemini-lithium-high", `{"includeThoughts":true}`, 65536},
 		{"gemini-4-hydrogen-tiered-high", ThinkingHigh, "gemini-4-hydrogen-tiered-high", `{"includeThoughts":true,"thinkingLevel":"HIGH"}`, 65536},
 	}
 	for _, c := range cases {
@@ -512,12 +519,13 @@ func TestAntigravityModelIDs(t *testing.T) {
 	  "gemini-3.1-pro-low":{},"gemini-pro-agent":{},"claude-opus-4-6-thinking":{},"claude-sonnet-4-6":{},
 	  "gpt-oss-120b-medium":{},"gemini-2.5-flash-thinking":{},"gemini-2.5-flash":{},"gemini-2.5-pro":{},
 	  "chat_20706":{"isInternal":true},"tab_flash_lite_preview":{},"gemini-3.1-flash-image":{},"gemini-3.5-flash-lite":{},
-	  "gemini-4-neon-low":{},"gemini-4-neon-xhigh":{},"gemini-4-carbon-disabled":{},"gemini-4-hydrogen-high":{},"gemini-4-hydrogen-tiered-high":{},"gemini-4-hydrogen-sonar":{}},
+	  "gemini-4-neon-low":{},"gemini-4-neon-xhigh":{},"gemini-4-carbon-disabled":{},"gemini-4-hydrogen-high":{},"gemini-4-hydrogen-tiered-high":{},"gemini-4-hydrogen-sonar":{},
+	  "gemini-helium-low":{},"gemini-helium-xhigh":{},"gemini-helium-tiered-high":{}},
 	  "imageGenerationModelIds":["gemini-3.1-flash-image"]}`
 	if err := json.Unmarshal([]byte(raw), &pl); err != nil {
 		t.Fatal(err)
 	}
-	want := "[claude-opus-4-6 claude-sonnet-4-6 gemini-2.5-flash gemini-3-flash gemini-3.1-pro gemini-3.5-flash gemini-3.5-flash-lite gemini-3.8-flash gemini-4-hydrogen gemini-4-hydrogen-sonar gemini-4-hydrogen-tiered-high gemini-4-neon gpt-oss-120b]"
+	want := "[claude-opus-4-6 claude-sonnet-4-6 gemini-2.5-flash gemini-3-flash gemini-3.1-pro gemini-3.5-flash gemini-3.5-flash-lite gemini-3.8-flash gemini-4-hydrogen gemini-4-hydrogen-sonar gemini-4-hydrogen-tiered-high gemini-4-neon gemini-helium gemini-helium-tiered-high gpt-oss-120b]"
 	if got := fmt.Sprint(pl.ids()); got != want {
 		t.Errorf("ids = %s", got)
 	}
@@ -543,6 +551,9 @@ func TestAnthropicDropsAntigravitySignatures(t *testing.T) {
 // gets a placeholder.
 func TestAntigravityVideo(t *testing.T) {
 	p := &antigravityProvider{}
+	if !p.TakesVideo("gemini-helium") || !p.TakesVideo("gemini-helium-tiered-high") || !p.TakesAudio("gemini-helium") || p.TakesVideo("gemini-pro") {
+		t.Fatal("a Gemini named by a word alone takes video and sound; gemini-pro is an old id")
+	}
 	if !p.TakesVideo("gemini-3.8-flash") || !p.TakesVideo("gemini-2.5-flash") || p.TakesVideo("claude-sonnet-4-6") || p.TakesVideo("gpt-oss-120b") {
 		t.Fatal("TakesVideo")
 	}

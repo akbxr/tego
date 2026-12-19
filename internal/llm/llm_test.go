@@ -373,8 +373,8 @@ func TestUpperEffortLevels(t *testing.T) {
 			t.Errorf("openai body %s %s: reasoning_effort %q, want %q", c.model, c.level, r.ReasoningEffort, c.want)
 		}
 	}
-	// Antigravity stops at high: max runs as gemini-3.8-flash-high.
-	if tg := resolveAntigravityModel("gemini-3.8-flash", ThinkingMax, 0); tg.wire != "gemini-3.8-flash-high" {
+	// Antigravity stops at high: max runs as the HIGH level.
+	if tg := resolveAntigravityModel("gemini-3.8-flash", ThinkingMax, 0); tg.wire != "gemini-3.8-flash-tiered" || tg.thinking == nil || tg.thinking.ThinkingLevel != "HIGH" {
 		t.Errorf("antigravity max: %q", tg.wire)
 	}
 	if got := EffectiveThinking(&antigravityProvider{}, "claude-opus-5-5", ThinkingMax); got != ThinkingHigh {
