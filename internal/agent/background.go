@@ -73,6 +73,9 @@ func (b *Background) start(t *TaskTool, specs []taskSpec, defs []*AgentDef, mode
 		bt := &bgTask{id: id, prompt: spec.Prompt, st: states[i], parent: t.Parent, cancel: cancel}
 		b.tasks = append(b.tasks, bt)
 		started[i] = id + " " + spec.Name
+		if spec.was != "" { // which one this is, under its new name and id
+			started[i] += " (the resumed " + spec.was + ")"
+		}
 		b.wg.Add(1)
 		go func() {
 			defer b.wg.Done()

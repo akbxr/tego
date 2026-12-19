@@ -311,7 +311,7 @@ func TestTaskTimeLimitSources(t *testing.T) {
 	for _, s := range parent.Subagents() {
 		got = append(got, s.Name+" "+fmtLimit(s.Limit))
 	}
-	if fmt.Sprint(got) != "[C 5m D 2m]" {
+	if fmt.Sprint(got) != "[C2 5m D2 2m]" { // under the names of the tasks that resumed them
 		t.Fatalf("limits after resume %v", got)
 	}
 }

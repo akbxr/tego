@@ -68,7 +68,9 @@ func TestResumeSubagent(t *testing.T) {
 	}
 	stopped := prov.sizes[len(prov.sizes)-1]
 
-	out, err = taskCall(t, task, map[string]string{"name": "Other", "prompt": "go on", "resume": "worker"})
+	// It shows as the task that resumes it names it: that task is what it
+	// does now. A task named as it is leaves it.
+	out, err = taskCall(t, task, map[string]string{"name": "worker", "prompt": "go on", "resume": "worker"})
 	if err != nil || !strings.HasPrefix(out, "## Worker (done)\nfinished") || strings.Contains(out, "[resume:") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -88,13 +90,40 @@ func TestResumeSubagent(t *testing.T) {
 		t.Fatalf("panel %+v", subs)
 	}
 
-	// A done one can be asked for more too; an unknown one says what can be.
-	if _, err := taskCall(t, task, map[string]string{"name": "W", "prompt": "go on", "resume": "Worker"}); err != nil {
-		t.Fatal(err)
+	// A done one can be asked for more too, as other work: it shows under
+	// that task's name, and the name it had still resumes it.
+	ui := &infoUI{}
+	parent.UI = ui
+	out, err = taskCall(t, task, map[string]string{"name": "LadderServer", "prompt": "go on", "resume": "Worker"})
+	if err != nil || !strings.HasPrefix(out, "## LadderServer (done)\nfinished") {
+		t.Fatalf("%v\n%s", err, out)
 	}
+	if subs := parent.Subagents(); len(subs) != 1 || subs[0].Name != "LadderServer" {
+		t.Fatalf("panel %+v", subs)
+	}
+	if !slices.Contains(ui.infos, "  ⇢ [LadderServer] resumed (it was Worker)") {
+		t.Fatalf("infos %q", ui.infos)
+	}
+	parent.UI = nopUI{}
+	if e, _ := parent.takeEnded("worker"); e == nil || e.name != "LadderServer" || e.sub.Name != "LadderServer" || fmt.Sprint(e.was) != "[Worker]" {
+		t.Fatalf("by the name it had: %+v", e)
+	} else {
+		parent.keepEnded(e)
+	}
+	// An unknown one says what can be.
 	if _, err := taskCall(t, task, map[string]string{"name": "W", "prompt": "x", "resume": "Nobody"}); err == nil ||
-		!strings.Contains(err.Error(), "these can be: Worker") {
+		!strings.Contains(err.Error(), "these can be: LadderServer") {
 		t.Fatalf("unknown: %v", err)
+	}
+	// Named back, it has one name again; a newer one of a name comes
+	// before one that only had it.
+	if out, err := taskCall(t, task, map[string]string{"name": "Worker", "prompt": "go on", "resume": "LadderServer"}); err != nil || !strings.HasPrefix(out, "## Worker (done)") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if e, _ := parent.takeEnded("LadderServer"); e == nil || e.name != "Worker" || fmt.Sprint(e.was) != "[LadderServer]" {
+		t.Fatalf("named back: %+v", e)
+	} else {
+		parent.keepEnded(e)
 	}
 	// Another session or branch forgets them.
 	parent.SetHistory(nil)
@@ -230,7 +259,7 @@ func TestResumeAfterRestart(t *testing.T) {
 	}
 	parent, task, prov, ui := restart()
 	out, err := taskCall(t, task, map[string]string{"name": "x", "prompt": "go on", "resume": "worker"})
-	if err != nil || !strings.HasPrefix(out, "## Worker (done)\nfinished") {
+	if err != nil || !strings.HasPrefix(out, "## x (done)\nfinished") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if prov.n != 1 || prov.first[0] != "work" || prov.sizes[0] <= stopped {
@@ -242,7 +271,8 @@ func TestResumeAfterRestart(t *testing.T) {
 	resumedAt := prov.sizes[0]
 	parent.Session.Close()
 
-	// Again: it goes on from all it did, and the file adds only that.
+	// Again, by the name it had before that task named it x: it goes on
+	// from all it did, and the file adds only that.
 	parent, task, prov, _ = restart()
 	if _, err := taskCall(t, task, map[string]string{"name": "x", "prompt": "go on", "resume": "Worker"}); err != nil {
 		t.Fatal(err)

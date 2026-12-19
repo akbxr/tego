@@ -421,10 +421,10 @@ func (t *TaskTool) pickNamed(asked []string) []taskModel {
 func (t *TaskTool) resumeProperty() string {
 	if t.nested() {
 		return `,"resume":{"type":"string","description":"Resume a subagent you started that ended, by its name, ` +
-			`instead of starting a new one: it keeps its context, and prompt says what to do next. Its agent, folder and model stay its own. Worktree subagents can't be resumed."}`
+			`instead of starting a new one: it keeps its context, and prompt says what to do next. It shows under this task's name. Its agent, folder and model stay its own. Worktree subagents can't be resumed."}`
 	}
 	return `,"resume":{"type":"string","description":"Resume a subagent of this session that ended, by its name or task id (t3), ` +
-		`instead of starting a new one: it keeps its context, and prompt says what to do next. Its agent and folder stay its own, and its model too unless it ran on the session's: then it runs on the session's model as it is now. Worktree subagents can't be resumed."}`
+		`instead of starting a new one: it keeps its context, and prompt says what to do next. It shows under this task's name (its id and old name still resume it). Its agent and folder stay its own, and its model too unless it ran on the session's: then it runs on the session's model as it is now. Worktree subagents can't be resumed."}`
 }
 
 // taskSpec is one task of a task call.
@@ -445,6 +445,7 @@ type taskSpec struct {
 	Background bool `json:"background"`
 
 	resumed *endedSub        // the one Resume names, taken out of the kept ones
+	was     string           // the name it had, when this task gives it another
 	spec    string           // the model it was asked to run on ("" = the session's)
 	sess    *session.Session // the session's file when the task was called, to record it in
 	// declined is the flag of the parent's turn that called the task (taken
@@ -499,14 +500,21 @@ func (t *TaskTool) Run(ctx context.Context, input json.RawMessage) (string, erro
 			}
 			return "", err
 		}
-		// It goes on as what it was: its own name, agent and model. One
-		// that ran on the session's model follows it to the one it is now.
+		// It goes on as what it was, its own agent and model, under the
+		// name of this task: resumed for other work, it showed as the work
+		// it did first ("ThreePlayerQueueInvestigation" building a ladder).
+		// One that ran on the session's model follows it to the one it is
+		// now.
 		was := cmp.Or(e.ranOn, e.sub.Model)
 		e.ranOn = ""
 		if e.sub.followSession(p) || e.sub.sessionModel && was != e.sub.Model {
 			p.UI.OnInfo(fmt.Sprintf("  [%s] resumed on %s, the session's model now (it ran on %s)", e.name, p.Model, was))
 		}
-		in.Tasks[i] = taskSpec{Name: e.name, Prompt: task.Prompt, Resume: task.Resume, Minutes: task.Minutes, Background: task.Background, resumed: e, spec: e.model}
+		next := taskSpec{Name: e.newName(task.Name), Prompt: task.Prompt, Resume: task.Resume, Minutes: task.Minutes, Background: task.Background, resumed: e, spec: e.model}
+		if next.Name != e.name {
+			next.was = e.name
+		}
+		in.Tasks[i] = next
 	}
 	giveBack := func() { // the subagents taken to resume, when the call can't run
 		for _, task := range in.Tasks {
@@ -670,6 +678,7 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 	asked := task.Prompt // all it was asked, for its watchdog
 	prompt := task.Prompt
 	if e := task.resumed; e != nil {
+		e.rename(name) // now that it runs: a call that could not run left it as it was
 		sub, asked = e.sub, e.task+"\n\nThen: "+task.Prompt
 		// Its history may end with "your last response, no tools".
 		prompt = resumedNote + task.Prompt
@@ -726,6 +735,9 @@ func (t *TaskTool) runOne(ctx context.Context, task taskSpec, def *AgentDef, mod
 		verb := "started"
 		if task.resumed != nil {
 			verb = "resumed"
+			if task.was != "" {
+				verb += " (it was " + task.was + ")"
+			}
 		}
 		ui.root.OnInfo(fmt.Sprintf("  ⇢ [%s] %s", ui.label, verb))
 	}

@@ -36,11 +36,12 @@ const ResumableSubagents = endedMax
 type endedSub struct {
 	sub   *Agent
 	name  string
-	id    string // its background id ("t3"), if it ran in the background
-	agent string // its agent definition's name, if any
-	task  string // what it was asked, for its watchdog
-	model string // the model it was asked to run on ("" = the session's)
-	ranOn string // restored: the model it ran on last
+	was   []string // the names it had before: a task that resumes it for other work names it anew
+	id    string   // its background id ("t3"), if it ran in the background
+	agent string   // its agent definition's name, if any
+	task  string   // what it was asked, for its watchdog
+	model string   // the model it was asked to run on ("" = the session's)
+	ranOn string   // restored: the model it ran on last
 	// failed: its last run ended with an error (a limit, an interrupt): the
 	// one of a lead's that outlasts the lead's own run (keepFailedEnded).
 	failed bool
@@ -56,12 +57,13 @@ type endedSub struct {
 // endedMeta is what a session file's record keeps of a subagent besides
 // its history.
 type endedMeta struct {
-	Name  string `json:"name"`
-	ID    string `json:"id,omitempty"`
-	Agent string `json:"agent,omitempty"`
-	Task  string `json:"task,omitempty"`
-	Model string `json:"model,omitempty"`
-	RanOn string `json:"ran_on,omitempty"`
+	Name  string   `json:"name"`
+	Was   []string `json:"was,omitempty"`
+	ID    string   `json:"id,omitempty"`
+	Agent string   `json:"agent,omitempty"`
+	Task  string   `json:"task,omitempty"`
+	Model string   `json:"model,omitempty"`
+	RanOn string   `json:"ran_on,omitempty"`
 }
 
 // ref is how a task names it in "resume".
@@ -70,6 +72,36 @@ func (e *endedSub) ref() string {
 		return e.id
 	}
 	return e.name
+}
+
+// newName is the name a task that resumes e gives it: the task's own,
+// which says what it works on now, unless that is none, the name it has
+// or its id.
+func (e *endedSub) newName(asked string) string {
+	asked = strings.TrimSpace(asked)
+	if asked == "" || strings.EqualFold(asked, e.name) || asked == e.id {
+		return e.name
+	}
+	return asked
+}
+
+// called reports whether name is e's, now or before.
+func (e *endedSub) called(name string) bool {
+	return strings.EqualFold(e.name, name) || slices.ContainsFunc(e.was, func(w string) bool { return strings.EqualFold(w, name) })
+}
+
+// rename gives e the name of the task that resumes it; it still answers
+// to the names it had.
+func (e *endedSub) rename(name string) {
+	if name == e.name {
+		return
+	}
+	e.was = slices.DeleteFunc(e.was, func(w string) bool { return strings.EqualFold(w, name) })
+	e.was = append(e.was, e.name)
+	e.name = name
+	if e.sub != nil {
+		e.sub.Name = name // its calls, approvals and hooks say who
+	}
 }
 
 // fingerprint tells whether a message is still the one recorded.
@@ -94,7 +126,7 @@ func (e *endedSub) save(sess *session.Session) error {
 	if e.sess != sess || e.key == "" {
 		e.key = randomKey()
 	}
-	meta, err := json.Marshal(endedMeta{Name: e.name, ID: e.id, Agent: e.agent, Task: e.task, Model: e.model, RanOn: e.sub.Model})
+	meta, err := json.Marshal(endedMeta{Name: e.name, Was: e.was, ID: e.id, Agent: e.agent, Task: e.task, Model: e.model, RanOn: e.sub.Model})
 	if err != nil {
 		return err
 	}
@@ -129,7 +161,7 @@ func (a *Agent) restoreEnded() {
 		if json.Unmarshal(r.Meta, &m) != nil || m.Name == "" {
 			continue
 		}
-		ended = append(ended, &endedSub{name: m.Name, id: m.ID, agent: m.Agent, task: m.Task, model: m.Model, ranOn: m.RanOn,
+		ended = append(ended, &endedSub{name: m.Name, was: m.Was, id: m.ID, agent: m.Agent, task: m.Task, model: m.Model, ranOn: m.RanOn,
 			sess: a.Session, key: r.Key, rec: r.ID, saved: r.Count})
 	}
 	a.endedMu.Lock()
@@ -206,7 +238,8 @@ func (a *Agent) keepEnded(e *endedSub) {
 }
 
 // takeEnded takes out the ended subagent ref names, a background id or a
-// name (the latest of that name), so that no other task resumes it too.
+// name (the latest of that name, else the latest that had it before), so
+// that no other task resumes it too.
 func (a *Agent) takeEnded(ref string) (*endedSub, error) {
 	a.endedMu.Lock()
 	defer a.endedMu.Unlock()
@@ -215,6 +248,14 @@ func (a *Agent) takeEnded(ref string) (*endedSub, error) {
 	if idx < 0 {
 		for i := len(a.ended) - 1; i >= 0; i-- {
 			if strings.EqualFold(a.ended[i].name, ref) {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		for i := len(a.ended) - 1; i >= 0; i-- {
+			if a.ended[i].called(ref) {
 				idx = i
 				break
 			}
