@@ -197,17 +197,22 @@ func openaiMessages(out []oaMessage, msgs []Message) []oaMessage {
 }
 
 // openaiReasoningModel reports model ids that accept reasoning_effort: OpenAI's
-// reasoning models, and Gemini (Google's OpenAI-compatible endpoint and proxies
-// in front of AI Studio or the Gemini app map it to the thinking level).
+// reasoning models (the o-series, GPT-5 and every GPT after it), and Gemini
+// (Google's OpenAI-compatible endpoint and proxies in front of AI Studio or
+// the Gemini app map it to the thinking level).
 func openaiReasoningModel(model string) bool {
 	m := strings.ToLower(model)
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]
 	}
-	for _, p := range []string{"o1", "o3", "o4", "gpt-5", "gemini"} {
+	for _, p := range []string{"o1", "o3", "o4", "gemini"} {
 		if strings.HasPrefix(m, p) {
 			return true
 		}
+	}
+	if g := gptVersionRe.FindStringSubmatch(m); g != nil && strings.HasPrefix(m, "gpt-") {
+		major, _ := strconv.Atoi(g[1])
+		return major >= 5 // gpt-6.3-astra went out without an effort, so at its default
 	}
 	return false
 }

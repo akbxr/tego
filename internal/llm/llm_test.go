@@ -339,6 +339,9 @@ func TestUpperEffortLevels(t *testing.T) {
 	for _, c := range []struct{ model, level, want string }{
 		{"gpt-5.6", ThinkingMax, "max"},
 		{"gpt-6-luna", ThinkingMax, "max"},
+		{"gpt-6.3-astra", ThinkingMax, "max"},
+		{"gpt-6.3-astra", ThinkingXHigh, "xhigh"},
+		{"gpt-6.3-astra", ThinkingOff, ""},
 		{"gpt-5.4", ThinkingMax, "xhigh"},
 		{"gpt-5.2-codex", ThinkingXHigh, "xhigh"},
 		{"gpt-5.1", ThinkingMax, "high"},
@@ -358,6 +361,12 @@ func TestUpperEffortLevels(t *testing.T) {
 		{"google/gemini-3.8-flash", ThinkingMedium, "medium"},
 		{"gemini-4-neon", ThinkingOff, ""},
 		{"openai/gpt-5.6", ThinkingLow, "low"},
+		// Every GPT from 5 on, not only those named gpt-5.
+		{"gpt-6.3-astra", ThinkingXHigh, "xhigh"},
+		{"openai/gpt-6.3-astra", ThinkingMax, "max"},
+		{"gpt-6-luna", ThinkingLow, "low"},
+		{"gpt-4.1", ThinkingHigh, ""},
+		{"gpt-4o", ThinkingHigh, ""},
 		{"llama-4-maverick", ThinkingHigh, ""},
 	} {
 		body, err := openaiBody(&Request{Model: c.model, Thinking: c.level,
