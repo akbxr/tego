@@ -15,8 +15,16 @@ import (
 // and headers.
 const (
 	codexDefaultBase   = "https://chatgpt.com/backend-api"
+//
+// codexClientVersion is the Codex version tego says it is, and the backend
+// offers and accepts only the models whose minimal client version it
+// reaches: as 0.159.0 the list had no gpt-6.3-astra (minimal 0.166.0), and
+// a request for it was refused as "not supported when using Codex with a
+// ChatGPT account" on a plan that has it (measured, December 2026). A
+// model that is refused that way on a plan that should have it means this
+// is behind again.
 	codexOriginator    = "omp"
-	codexClientVersion = "0.159.0"
+	codexClientVersion = "0.179.0"
 	codexUserAgent     = "omp/18.8.9"
 	codexAuthClaim     = "https://api.openai.com/auth"
 )

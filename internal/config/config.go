@@ -99,7 +99,7 @@ var OAuthProviders = []string{"anthropic", "openai-codex", "google-antigravity",
 var defaultModels = map[string]string{
 	"anthropic":          "claude-sonnet-5-5",
 	"openai":             "gpt-5",
-	"openai-codex":       "gpt-5.6",
+	"openai-codex":       "gpt-6-luna", // the one every ChatGPT plan has, the free one too; the backend refuses gpt-5.6 now
 	"google-antigravity": "gemini-3.8-flash",
 	"github-copilot":     "gpt-4.1", // the model every plan includes; /model lists the plan's others
 	"openrouter":         "anthropic/claude-sonnet-4.5",
