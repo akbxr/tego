@@ -280,6 +280,13 @@ func (p *Pool) TakesAudio(model string) bool {
 	return len(p.members) > 0 && TakesAudio(p.members[0].Provider, model)
 }
 
+func (p *Pool) AudioForm(model string) AudioForm {
+	if len(p.members) == 0 {
+		return AudioForm{}
+	}
+	return AudioFormOf(p.members[0].Provider, model)
+}
+
 // ContextWindow is the smallest window an account reports for model: a
 // request may go to any of them. 0 when none reports one.
 func (p *Pool) ContextWindow(ctx context.Context, model string) int {

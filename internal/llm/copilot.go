@@ -544,7 +544,7 @@ func (p *copilotProvider) body(req *Request, route copilotRoute, m *copilotModel
 		if !ok {
 			effort = openaiEffort(r.Model, r.Thinking)
 		}
-		return responsesBody(&r, effort, p.name)
+		return responsesBody(&r, effort, p.name, false)
 	}
 	if effort, ok := m.effort(r.Thinking); ok {
 		return openaiBodyEffort(&r, false, effort)

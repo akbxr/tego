@@ -152,8 +152,13 @@ func (t *readTool) readVideo(ctx context.Context, p string, o video.Options) (st
 	if clip.Audio {
 		// A model that hears gets the part's sound itself, not a transcript.
 		if TakesAudio(ctx) {
-			if _, blk, err := audio.Encode(ctx, p, t.env.rel(p), audio.Options{Start: clip.Start, End: clip.End, Encode: true}); err == nil {
+			_, blk, err := audio.Encode(ctx, p, t.env.rel(p), audio.Options{Start: clip.Start, End: clip.End, Encode: true, Form: audioForm(ctx)})
+			if err == nil {
 				return strings.Replace(text, "has audio (not included)", "sound attached after the frames", 1), append(blocks, blk), nil
+			}
+			if errors.Is(err, audio.ErrTooLong) && !TakesVideo(ctx) {
+				// One that only hears (GPT-6.3 Astra) is told how to get the sound.
+				text += fmt.Sprintf(". Its sound is not attached: it is %v; read a shorter part with start/end to hear it", err)
 			}
 		}
 		text += audio.SoundTrack(ctx, p, t.env.rel(p), clip.Start, clip.End)
@@ -167,6 +172,7 @@ func (t *readTool) readAudio(ctx context.Context, p string, o audio.Options) (st
 	name := t.env.rel(p)
 	note := ""
 	if TakesAudio(ctx) {
+		o.Form = audioForm(ctx)
 		clip, blk, err := audio.Encode(ctx, p, name, o)
 		if err == nil {
 			return clip.DescribeNative(name), []llm.Block{blk}, nil

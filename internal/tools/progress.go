@@ -1,6 +1,10 @@
 package tools
 
-import "context"
+import (
+	"context"
+
+	"github.com/akbxr/tego/internal/llm"
+)
 
 type progressKey struct{}
 
@@ -53,16 +57,28 @@ func TakesVideo(ctx context.Context) bool {
 
 type audioKey struct{}
 
-// WithAudio returns a context saying the model takes audio files: tools
-// then return an audio block instead of a transcript.
+// WithAudio returns a context saying the model takes audio files, as
+// Gemini does: tools then return an audio block instead of a transcript.
 func WithAudio(ctx context.Context) context.Context {
-	return context.WithValue(ctx, audioKey{}, true)
+	return WithAudioForm(ctx, llm.AudioForm{})
 }
 
-// TakesAudio reports whether ctx came from WithAudio.
+// WithAudioForm is WithAudio for a model that takes audio in form: other
+// formats, or clips less long (GPT-6.3 Astra).
+func WithAudioForm(ctx context.Context, form llm.AudioForm) context.Context {
+	return context.WithValue(ctx, audioKey{}, form)
+}
+
+// TakesAudio reports whether ctx came from WithAudio or WithAudioForm.
 func TakesAudio(ctx context.Context) bool {
-	v, _ := ctx.Value(audioKey{}).(bool)
-	return v
+	_, ok := ctx.Value(audioKey{}).(llm.AudioForm)
+	return ok
+}
+
+// audioForm is the form the model of ctx takes audio in.
+func audioForm(ctx context.Context) llm.AudioForm {
+	f, _ := ctx.Value(audioKey{}).(llm.AudioForm)
+	return f
 }
 
 type wakeKey struct{}

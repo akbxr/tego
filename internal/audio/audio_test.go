@@ -107,8 +107,48 @@ func TestEncode(t *testing.T) {
 
 	long := filepath.Join(dir, "long.flac")
 	ffmpeg(t, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "3700", long)
-	if _, _, err := Encode(context.Background(), long, "long", Options{}); !errors.Is(err, ErrTooLong) {
+	if _, _, err := Encode(context.Background(), long, "long", Options{}); !errors.Is(err, ErrTooLong) || err.Error() != "longer than 60 minutes" {
 		t.Fatalf("an hour and more: %v", err)
+	}
+
+	// A model that takes fewer forms (GPT-6.3 Astra: MP3, WAV and Ogg, 20
+	// minutes a clip): a file in one of them goes as is, any other is
+	// encoded, and a longer span does not go, by its limit.
+	gpt := llm.AudioForm{Types: []string{"audio/mp3", "audio/mpeg", "audio/wav", "audio/ogg"}, ClipSeconds: 20 * 60}
+	aiff, flac, opus, oggFlac := filepath.Join(dir, "a.aiff"), filepath.Join(dir, "a.flac"), filepath.Join(dir, "a.opus.ogg"), filepath.Join(dir, "a.flac.ogg")
+	ffmpeg(t, "-i", wav, aiff)
+	ffmpeg(t, "-i", wav, flac)
+	ffmpeg(t, "-i", wav, "-c:a", "libopus", opus)
+	ffmpeg(t, "-i", wav, "-c:a", "flac", "-f", "ogg", oggFlac)
+	for _, c := range []struct {
+		path, gemini, gpt string
+	}{
+		{wav, "audio/wav", "audio/wav"},
+		{opus, "audio/ogg", "audio/ogg"},
+		{aiff, "audio/aiff", "audio/mp3"},
+		{flac, "audio/flac", "audio/mp3"},
+		{oggFlac, "audio/ogg", "audio/mp3"},
+		{m4a, "audio/mp3", "audio/mp3"},
+	} {
+		_, g, err := Encode(context.Background(), c.path, "a", Options{})
+		if err != nil || g.MediaType != c.gemini {
+			t.Errorf("%s for Gemini: %v %s, want %s", filepath.Base(c.path), err, g.MediaType, c.gemini)
+		}
+		_, o, err := Encode(context.Background(), c.path, "a", Options{Form: gpt})
+		if err != nil || o.MediaType != c.gpt || (c.gemini == c.gpt) != (o.Data == g.Data) {
+			t.Errorf("%s for GPT: %v %s, want %s", filepath.Base(c.path), err, o.MediaType, c.gpt)
+		}
+	}
+	mid := filepath.Join(dir, "mid.flac")
+	ffmpeg(t, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1230", mid)
+	if _, _, err := Encode(context.Background(), mid, "mid", Options{Form: gpt}); !errors.Is(err, ErrTooLong) || err.Error() != "longer than 20 minutes" {
+		t.Fatalf("20 minutes and more for GPT: %v", err)
+	}
+	if _, b, err := Encode(context.Background(), mid, "mid", Options{Start: 30, Form: gpt}); err != nil || b.MediaType != "audio/mp3" || Seconds(b) != 1200 {
+		t.Fatalf("20 minutes of it for GPT: %v %s %v", err, b.MediaType, Seconds(b))
+	}
+	if _, _, err := Encode(context.Background(), mid, "mid", Options{}); err != nil {
+		t.Fatalf("the same for Gemini: %v", err)
 	}
 
 	clip := filepath.Join(dir, "clip.mp4")

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -331,6 +332,45 @@ type AudioInput interface {
 func TakesAudio(p Provider, model string) bool {
 	v, ok := p.(AudioInput)
 	return ok && v.TakesAudio(model)
+}
+
+// AudioForm is what a model that takes audio takes of it. The zero value
+// is Gemini's: its formats, a clip up to an hour, and no bound on the
+// sound of one request besides the size of the request.
+type AudioForm struct {
+	// Types are the media types taken; nil: Gemini's (MP3, WAV, AIFF, AAC,
+	// Ogg, FLAC).
+	Types []string
+	// ClipSeconds is the longest one clip may run; 0: an hour.
+	ClipSeconds int
+	// RequestSeconds is the most sound one request may carry in all, that
+	// of earlier turns and of tool results included; 0: no bound.
+	RequestSeconds int
+}
+
+// Takes reports whether a clip of mediaType goes as it is.
+func (f AudioForm) Takes(mediaType string) bool {
+	return f.Types == nil || slices.Contains(f.Types, mediaType)
+}
+
+// Fits reports whether a clip of mediaType that runs seconds (0: not
+// known) goes to the model.
+func (f AudioForm) Fits(mediaType string, seconds float64) bool {
+	return f.Takes(mediaType) && (f.ClipSeconds <= 0 || seconds <= float64(f.ClipSeconds))
+}
+
+// AudioForms is implemented by providers whose models take audio in fewer
+// forms than Gemini does.
+type AudioForms interface {
+	AudioForm(model string) AudioForm
+}
+
+// AudioFormOf is the form p's model takes audio in.
+func AudioFormOf(p Provider, model string) AudioForm {
+	if f, ok := p.(AudioForms); ok {
+		return f.AudioForm(model)
+	}
+	return AudioForm{}
 }
 
 // CacheExpiry is implemented by providers whose prompt cache lives for an

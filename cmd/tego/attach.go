@@ -201,6 +201,19 @@ func (a *app) loadVideo(path, name string) (desc string, blocks []llm.Block, sum
 	desc = clip.Describe(name) + ". Read it with start/end/frames for a closer look." + note
 	summary = fmt.Sprintf("%s · %d frames", video.Stamp(clip.Duration), len(clip.Frames))
 	if clip.Audio {
+		// A model that hears but takes no video (GPT-6.3 Astra) gets the
+		// sound itself with the frames, as when it reads the file.
+		if a.ag != nil && llm.TakesAudio(a.ag.Provider, a.ag.Model) && !llm.TakesVideo(a.ag.Provider, a.ag.Model) {
+			o := audio.Options{Start: clip.Start, End: clip.End, Encode: true, Form: llm.AudioFormOf(a.ag.Provider, a.ag.Model)}
+			_, blk, err := audio.Encode(ctx, path, name, o)
+			if err == nil {
+				desc = strings.Replace(desc, "has audio (not included)", "sound attached after the frames", 1)
+				return desc, append(clip.Blocks(), blk), summary + " · with sound", nil
+			}
+			if errors.Is(err, audio.ErrTooLong) {
+				desc += fmt.Sprintf(" Its sound is not attached: it is %v; read a part with start/end to hear it.", err)
+			}
+		}
 		if t := audio.SoundTrack(ctx, path, name, clip.Start, clip.End); t != "" {
 			desc += t
 			summary += " · sound transcribed"
@@ -232,7 +245,7 @@ func (a *app) loadAudio(path, name string) (desc string, blocks []llm.Block, sum
 	note := ""
 	if a.ag != nil && llm.TakesAudio(a.ag.Provider, a.ag.Model) {
 		ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		clip, blk, err := audio.Encode(ectx, path, name, audio.Options{})
+		clip, blk, err := audio.Encode(ectx, path, name, audio.Options{Form: llm.AudioFormOf(a.ag.Provider, a.ag.Model)})
 		cancel()
 		if err == nil {
 			return clip.DescribeNative(name) + ". Read it with start/end to hear a part again.", []llm.Block{blk},

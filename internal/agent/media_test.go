@@ -217,6 +217,59 @@ func TestMediaBudgetCountsVideos(t *testing.T) {
 	}
 }
 
+// The sound of one request has a bound of its own where the provider has
+// one (GPT-6.3 Astra: 20 minutes, earlier turns included, and every
+// request over it is refused as audio_too_large): the oldest clips are
+// left out in steps, and the images stay.
+func TestMediaBudgetForSound(t *testing.T) {
+	prov := &hearingProvider{clip: 1200, all: 1200}
+	ui := &infoUI{}
+	clips := []llm.Block{sound("a.mp3", "audio/mp3", 400), sound("b.mp3", "audio/mp3", 400), sound("c.mp3", "audio/mp3", 400), sound("d.mp3", "audio/mp3", 400), sound("e.mp3", "audio/mp3", 400)}
+	h := soundHistory(clips[0], clips[1:]...)
+	h[0].Blocks = append(h[0].Blocks, frame(1))
+	a := &Agent{Provider: prov, UI: ui, Model: "gpt-6.3-astra", Messages: h}
+	if err := a.Run(context.Background(), "which take is best?"); err != nil {
+		t.Fatal(err)
+	}
+	sent := prov.last.Messages
+	// 2000 s over 1200 by 800, in steps of 300: 900 and more go, so 3 clips.
+	if got := fmt.Sprint(requestSounds(sent)); got != "[d.mp3 e.mp3]" || len(requestImages(sent)) != 1 {
+		t.Fatalf("sent %s and %d images", got, len(requestImages(sent)))
+	}
+	if got := sent[0].Blocks[1].Text; got != "[audio elided: /takes/a.mp3; read it again if needed]" {
+		t.Errorf("attachment stub %q", got)
+	}
+	if res := sent[2].Blocks[0]; len(res.Images) != 0 || !strings.HasSuffix(res.Content, "\n[audio elided: b.mp3; read it again if needed]") {
+		t.Errorf("tool result: %d sounds, %q", len(res.Images), res.Content)
+	}
+	if len(ui.infos) != 1 || ui.infos[0] != "34 minutes of sound in the context, and gpt-6.3-astra takes 20 in one request: the oldest 3 clips are left out of the requests (read them again to hear them)" {
+		t.Fatalf("notices %q", ui.infos)
+	}
+	if len(requestSounds(a.Messages)) != 5 {
+		t.Fatal("the history lost clips")
+	}
+
+	// One more clip within the step: the same are left out, and said once.
+	a.Messages = append(a.Messages, llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{{Type: llm.BlockText, Text: "and this"}, sound("f.mp3", "audio/mp3", 300)}})
+	first := fmt.Sprint(sent[:9])
+	if err := a.Run(context.Background(), "go on"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(requestSounds(prov.last.Messages)); got != "[d.mp3 e.mp3 f.mp3]" || fmt.Sprint(prov.last.Messages[:9]) != first || len(ui.infos) != 1 {
+		t.Fatalf("sent %s, notices %q", got, ui.infos)
+	}
+
+	// A model without the bound gets them all.
+	all := &audioProvider{}
+	b := &Agent{Provider: all, UI: ui, Model: "gemini-4-neon", Messages: soundHistory(clips[0], clips[1:]...)}
+	if err := b.Run(context.Background(), "which take is best?"); err != nil {
+		t.Fatal(err)
+	}
+	if len(requestSounds(all.last.Messages)) != 5 || len(ui.infos) != 1 {
+		t.Fatalf("Gemini got %v", requestSounds(all.last.Messages))
+	}
+}
+
 // A history already over the limit, as the subagent's that Anthropic
 // refused, goes through on the next request.
 func TestMediaBudgetRevivesRefusedHistory(t *testing.T) {

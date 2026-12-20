@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
+	"github.com/akbxr/tego/internal/audio"
 	"github.com/akbxr/tego/internal/images"
 	"github.com/akbxr/tego/internal/llm"
 )
@@ -21,16 +23,29 @@ import (
 // quarter of the limit, so the requests between two steps share their
 // prefix and the prompt cache holds, and a resumed session leaves out the
 // same. The history itself keeps the images. notify reports a step.
+//
+// The sound of one request has a bound of its own where the provider says
+// so (llm.AudioForm.RequestSeconds: GPT-6.3 Astra takes 20 minutes in all,
+// earlier turns included, and answers every request over it with
+// "audio_too_large"): the oldest clips are left out the same way.
 func (a *Agent) mediaBudget(msgs []llm.Message, notify bool) []llm.Message {
 	msgs = a.fitImages(msgs)
 	if a.Provider == nil {
 		return msgs
 	}
 	maxN, maxB := llm.MaxMedia(a.Provider, a.Model)
-	if maxN <= 0 && maxB <= 0 {
+	maxS := llm.AudioFormOf(a.Provider, a.Model).RequestSeconds
+	if maxN <= 0 && maxB <= 0 && maxS <= 0 {
 		return msgs
 	}
 	type ref struct{ msg, block, img int } // img -1: the block is the image
+	at := func(r ref) llm.Block {
+		b := msgs[r.msg].Blocks[r.block]
+		if r.img >= 0 {
+			b = b.Images[r.img]
+		}
+		return b
+	}
 	var refs []ref
 	var sizes []int
 	for i, m := range msgs {
@@ -50,19 +65,45 @@ func (a *Agent) mediaBudget(msgs []llm.Message, notify bool) []llm.Message {
 			}
 		}
 	}
-	k := mediaDrop(sizes, maxN, maxB)
-	if k <= 0 {
+	k := 0
+	if maxN > 0 || maxB > 0 {
+		k = mediaDrop(sizes, maxN, maxB)
+	}
+	gone := refs[:k:k]
+	if maxS > 0 {
+		// Of the clips still there, oldest first.
+		var clips []ref
+		var secs []int
+		for _, r := range refs[k:] {
+			if b := at(r); b.Type == llm.BlockAudio {
+				clips, secs = append(clips, r), append(secs, clipSeconds(b))
+			}
+		}
+		if n := mediaDrop(secs, 0, maxS); n > 0 {
+			gone = append(gone, clips[:n]...)
+			if notify && n > a.soundDropped {
+				a.soundDropped = n
+				total := 0
+				for _, s := range secs {
+					total += s
+				}
+				oldest := fmt.Sprintf("the oldest %d clips are", n)
+				if n == 1 {
+					oldest = "the oldest clip is"
+				}
+				a.UI.OnInfo(fmt.Sprintf("%d minutes of sound in the context, and %s takes %d in one request: %s left out of the requests (read them again to hear them)",
+					(total+59)/60, a.Model, maxS/60, oldest))
+			}
+		}
+	}
+	if len(gone) == 0 {
 		return msgs
 	}
 	if notify && k > a.mediaDropped {
 		a.mediaDropped = k
 		what, size := "images", ""
 		for _, r := range refs {
-			b := msgs[r.msg].Blocks[r.block]
-			if r.img >= 0 {
-				b = b.Images[r.img]
-			}
-			if b.Type != llm.BlockImage {
+			if at(r).Type != llm.BlockImage {
 				what = "images, videos and sound files"
 			}
 		}
@@ -81,7 +122,7 @@ func (a *Agent) mediaBudget(msgs []llm.Message, notify bool) []llm.Message {
 
 	drop := map[[2]int][]int{} // message, block → images left out (-1: the block)
 	touched := map[int]bool{}
-	for _, r := range refs[:k] {
+	for _, r := range gone {
 		key := [2]int{r.msg, r.block}
 		drop[key] = append(drop[key], r.img)
 		touched[r.msg] = true
@@ -137,6 +178,15 @@ func (a *Agent) mediaBudget(msgs []llm.Message, notify bool) []llm.Message {
 		out[i].Blocks = blocks
 	}
 	return out
+}
+
+// clipSeconds is how long the sound of an audio block runs, rounded up;
+// one that does not say is taken for tego's own encoding, 24 kbps.
+func clipSeconds(b llm.Block) int {
+	if s := audio.Seconds(b); s > 0 {
+		return int(math.Ceil(s))
+	}
+	return len(b.Data)/4000 + 1
 }
 
 // inlineMedia reports a block whose data goes in the request: an image, or

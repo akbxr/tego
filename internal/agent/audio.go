@@ -11,13 +11,24 @@ import (
 	"github.com/akbxr/tego/internal/llm"
 )
 
-// audioAsText returns msgs for a model that can't take audio: each audio
-// block (attached or returned by a tool for a model that could, before a
-// switch) becomes its transcript, or a note saying why there is none. The
-// history keeps the audio. Conversions are kept, so every request sends
-// the same text and the prompt cache holds.
+// audioAsText returns msgs for a model that can't take the audio in them:
+// each audio block (attached or returned by a tool for a model that could,
+// before a switch) becomes its transcript, or a note saying why there is
+// none. A model that hears keeps the clips it takes; the others, in a
+// format it lacks or longer than its clips go (Gemini's FLAC or its hour
+// to GPT-6.3 Astra), become text too. The history keeps the audio.
+// Conversions are kept, so every request sends the same text and the
+// prompt cache holds.
 func (a *Agent) audioAsText(ctx context.Context, msgs []llm.Message) []llm.Message {
-	if llm.TakesAudio(a.Provider, a.Model) || !hasType(msgs, llm.BlockAudio) {
+	fits := func(llm.Block) bool { return false }
+	if llm.TakesAudio(a.Provider, a.Model) {
+		form := llm.AudioFormOf(a.Provider, a.Model)
+		if form.Types == nil && form.ClipSeconds <= 0 {
+			return msgs // every clip there is
+		}
+		fits = func(b llm.Block) bool { return form.Fits(b.MediaType, audio.Seconds(b)) }
+	}
+	if !hasType(msgs, llm.BlockAudio) {
 		return msgs
 	}
 	out := slices.Clone(msgs)
@@ -28,12 +39,12 @@ func (a *Agent) audioAsText(ctx context.Context, msgs []llm.Message) []llm.Messa
 		blocks := make([]llm.Block, 0, len(m.Blocks))
 		for _, b := range m.Blocks {
 			switch {
-			case b.Type == llm.BlockAudio:
+			case b.Type == llm.BlockAudio && !fits(b):
 				blocks = append(blocks, llm.Block{Type: llm.BlockText, Text: a.transcript(ctx, b)})
 			case b.Type == llm.BlockToolResult && hasType(b.Images, llm.BlockAudio):
 				imgs := make([]llm.Block, 0, len(b.Images))
 				for _, img := range b.Images {
-					if img.Type != llm.BlockAudio {
+					if img.Type != llm.BlockAudio || fits(img) {
 						imgs = append(imgs, img)
 						continue
 					}
@@ -65,7 +76,7 @@ func (a *Agent) transcript(ctx context.Context, b llm.Block) string {
 	}
 	var s string
 	if err != nil {
-		s = fmt.Sprintf("[audio %s omitted: this model can't take audio, and reading it failed: %v]", m.Name, err)
+		s = fmt.Sprintf("[audio %s omitted: this model can't take it, and reading it failed: %v]", m.Name, err)
 	} else {
 		// Answers about it from before a model switch may cite what it sounds like.
 		s = tr.Text() + "\nNote from tego: before a model switch, this conversation ran on a model that took this audio itself, sound included. What earlier replies say about its sound (voice, tone, pace, noises) was heard, not guessed; you get the text above only."

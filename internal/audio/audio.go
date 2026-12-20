@@ -1,8 +1,8 @@
 // Package audio gets an audio file to a model. Models that take audio
-// (Gemini) get the sound itself: the file as is when it is small and in a
-// format Gemini reads, else re-encoded small. The rest get a transcript
-// with timestamps from a local whisper (whisper.go), or a note saying why
-// there is none. It needs ffmpeg and ffprobe on PATH.
+// (Gemini, GPT-6.3 Astra) get the sound itself: the file as is when it is
+// small and in a format the model reads, else re-encoded small. The rest
+// get a transcript with timestamps from a local whisper (whisper.go), or a
+// note saying why there is none. It needs ffmpeg and ffprobe on PATH.
 package audio
 
 import (
@@ -40,11 +40,21 @@ const (
 	sampleRate     = 16000
 )
 
-// ErrTooLong and ErrTooBig say a span can't go as one clip.
+// ErrTooLong and ErrTooBig say a span can't go as one clip. An error that
+// is ErrTooLong names the limit of the model it was for.
 var (
-	ErrTooLong = fmt.Errorf("longer than %d minutes", MaxNative/60)
-	ErrTooBig  = fmt.Errorf("over %d MB encoded", MaxNativeBytes>>20)
+	ErrTooLong error = tooLong{MaxNative}
+	ErrTooBig        = fmt.Errorf("over %d MB encoded", MaxNativeBytes>>20)
 )
+
+type tooLong struct{ seconds int }
+
+func (e tooLong) Error() string { return fmt.Sprintf("longer than %d minutes", e.seconds/60) }
+
+func (e tooLong) Is(target error) bool {
+	_, ok := target.(tooLong)
+	return ok
+}
 
 // ErrNoFFmpeg is returned when ffmpeg or ffprobe is not on PATH.
 var ErrNoFFmpeg = errors.New("reading audio needs ffmpeg and ffprobe on PATH (macOS: brew install ffmpeg; Debian/Ubuntu: apt install ffmpeg)")
@@ -102,6 +112,9 @@ func Available() bool { return video.Available() }
 type Options struct {
 	Start, End float64
 	Encode     bool // never send the file as is (a video's sound)
+	// Form is what the model takes (the zero value: what Gemini does): a
+	// longer span is ErrTooLong, and a file in a format it lacks is encoded.
+	Form llm.AudioForm
 }
 
 // Clip is what was read of an audio file.
@@ -212,16 +225,20 @@ func Encode(ctx context.Context, path, name string, o Options) (*Clip, llm.Block
 	if err != nil {
 		return nil, llm.Block{}, err
 	}
-	if c.End-c.Start > MaxNative || c.End <= 0 {
-		return nil, llm.Block{}, ErrTooLong
+	longest := MaxNative
+	if o.Form.ClipSeconds > 0 {
+		longest = min(longest, o.Form.ClipSeconds)
+	}
+	if c.End-c.Start > float64(longest) || c.End <= 0 {
+		return nil, llm.Block{}, tooLong{longest}
 	}
 	meta, _ := json.Marshal(Meta{Name: name, Duration: c.Duration, Start: c.Start, End: c.End})
-	if mt := c.originalType(); mt != "" && c.whole() && !o.Encode {
+	if mt := c.originalType(o.Form); mt != "" && c.whole() && !o.Encode {
 		if data, err := os.ReadFile(path); err == nil && len(data) <= MaxOriginalBytes {
 			return c, llm.Block{Type: llm.BlockAudio, MediaType: mt, Data: base64.StdEncoding.EncodeToString(data), Input: meta}, nil
 		}
 	}
-	data, mt, err := encode(ctx, path, c.Start, c.End)
+	data, mt, err := encode(ctx, path, c.Start, c.End, o.Form)
 	if err != nil {
 		return nil, llm.Block{}, err
 	}
@@ -233,8 +250,17 @@ func Encode(ctx context.Context, path, name string, o Options) (*Clip, llm.Block
 
 // originalType is the MIME type to send the file as is with, or "" when it
 // needs encoding: too big, or not one of Gemini's formats (WAV, MP3, AIFF,
-// AAC, Ogg, FLAC).
-func (c *Clip) originalType() string {
+// AAC, Ogg, FLAC), or not one the model takes (GPT: MP3, WAV, and Ogg
+// with Opus or Vorbis in it, which is what was tried).
+func (c *Clip) originalType(form llm.AudioForm) string {
+	mt := c.geminiType()
+	if mt == "" || !form.Takes(mt) || form.Types != nil && c.codec == "flac" {
+		return ""
+	}
+	return mt
+}
+
+func (c *Clip) geminiType() string {
 	if c.size <= 0 || c.size > MaxOriginalBytes {
 		return ""
 	}
@@ -256,20 +282,29 @@ func (c *Clip) originalType() string {
 	return ""
 }
 
-// encode writes start..end of path as mono 16 kHz MP3 at 24 kbps, or ADTS
-// AAC when ffmpeg has no LAME.
-func encode(ctx context.Context, path string, start, end float64) ([]byte, string, error) {
+// encodings are the forms a clip is encoded in, the first the model takes
+// and ffmpeg can write: MP3, else what the model reads when ffmpeg has no
+// LAME (Gemini ADTS AAC, GPT Opus in Ogg).
+var encodings = []struct {
+	mt   string
+	args []string
+}{
+	{"audio/mp3", []string{"-c:a", "libmp3lame", "-b:a", "24k", "-f", "mp3", "-"}},
+	{"audio/aac", []string{"-c:a", "aac", "-b:a", "32k", "-f", "adts", "-"}},
+	{"audio/ogg", []string{"-c:a", "libopus", "-b:a", "24k", "-f", "ogg", "-"}},
+}
+
+// encode writes start..end of path as mono 16 kHz MP3 at 24 kbps, or in
+// the next of the encodings when ffmpeg has no LAME.
+func encode(ctx context.Context, path string, start, end float64, form llm.AudioForm) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	args := append(cutArgs(path, start, end), "-ac", "1", "-ar", strconv.Itoa(sampleRate))
 	var last error
-	for _, f := range []struct {
-		mt   string
-		args []string
-	}{
-		{"audio/mp3", []string{"-c:a", "libmp3lame", "-b:a", "24k", "-f", "mp3", "-"}},
-		{"audio/aac", []string{"-c:a", "aac", "-b:a", "32k", "-f", "adts", "-"}},
-	} {
+	for _, f := range encodings {
+		if !form.Takes(f.mt) || form.Types == nil && f.mt == "audio/ogg" { // Opus in Ogg is not sure to be on Gemini's list
+			continue
+		}
 		cmd := exec.CommandContext(ctx, "ffmpeg", append(append([]string{}, args...), f.args...)...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr

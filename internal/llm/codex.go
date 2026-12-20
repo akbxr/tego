@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 // Codex (ChatGPT Plus/Pro subscription) Responses backend: request shape
 // and headers.
-const (
-	codexDefaultBase   = "https://chatgpt.com/backend-api"
 //
 // codexClientVersion is the Codex version tego says it is, and the backend
 // offers and accepts only the models whose minimal client version it
@@ -23,6 +23,8 @@ const (
 // ChatGPT account" on a plan that has it (measured, December 2026). A
 // model that is refused that way on a plan that should have it means this
 // is behind again.
+const (
+	codexDefaultBase   = "https://chatgpt.com/backend-api"
 	codexOriginator    = "omp"
 	codexClientVersion = "0.179.0"
 	codexUserAgent     = "omp/18.8.9"
@@ -42,6 +44,35 @@ func (p *codexProvider) MaxMedia(string) (images, bytes int) { return 1500, 400 
 
 // ImplicitPrefixCache: OpenAI caches prompt prefixes on its own.
 func (p *codexProvider) ImplicitPrefixCache(string) bool { return true }
+
+// TakesAudio: GPT-6.3 Astra hears (the backend's list gives it the input
+// modalities text, image and audio); to GPT-6.2 Astra the backend answers
+// "Audio input is not supported by this model".
+func (p *codexProvider) TakesAudio(model string) bool { return codexAudioModel(model) }
+
+// AudioForm is what the backend took in December 2026: MP3, WAV and Ogg
+// (AAC, FLAC and AIFF: "Invalid audio URL"), in a message and in a tool's
+// output. A clip of 21 minutes was "too long". Two of 16 minutes in one
+// request were "too large" together where one of 19 went, so a request
+// holds a clip's worth: OpenAI's 64 MiB of decoded audio, which is not
+// counted at the file's own sample rate (44.1 kHz stereo went as 16 kHz
+// mono did).
+func (p *codexProvider) AudioForm(string) AudioForm {
+	return AudioForm{Types: []string{"audio/mp3", "audio/mpeg", "audio/wav", "audio/ogg"}, ClipSeconds: 20 * 60, RequestSeconds: 20 * 60}
+}
+
+var astraRe = regexp.MustCompile(`^gpt-(\d+)(?:\.(\d+))?-astra`)
+
+// codexAudioModel reports the models that take audio: Astra from 6.3 on.
+func codexAudioModel(model string) bool {
+	m := astraRe.FindStringSubmatch(strings.ToLower(model))
+	if m == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return major > 6 || major == 6 && minor >= 3
+}
 
 // codexURL resolves the responses endpoint from an optional base URL.
 func codexURL(base string) string {
@@ -151,10 +182,21 @@ type cxInPart struct {
 	Text     string `json:"text,omitempty"`
 	Detail   string `json:"detail,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
+	AudioURL string `json:"audio_url,omitempty"`
 }
 
 func codexImage(b *Block) cxInPart {
 	return cxInPart{Type: "input_image", Detail: "auto", ImageURL: dataURL(b)}
+}
+
+// codexAudio is an audio block as the input_audio part of a message or of
+// a tool's output, under the media type OpenAI's table has for MP3.
+func codexAudio(b *Block) cxInPart {
+	mt := b.MediaType
+	if mt == "audio/mp3" {
+		mt = "audio/mpeg"
+	}
+	return cxInPart{Type: "input_audio", AudioURL: "data:" + mt + ";base64," + b.Data}
 }
 
 type cxFunctionCall struct {
@@ -164,15 +206,16 @@ type cxFunctionCall struct {
 	Arguments string `json:"arguments"`
 }
 
-// cxFunctionOutput.Output is a string, or a []cxInPart of
-// input_text and input_image parts when the tool returned images.
+// cxFunctionOutput.Output is a string, or a []cxInPart of input_text,
+// input_image and input_audio parts when the tool returned images or, to
+// a model that hears, sound.
 type cxFunctionOutput struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	Output any    `json:"output"`
 }
 
-func codexToolOutput(b *Block) cxFunctionOutput {
+func codexToolOutput(b *Block, audio bool) cxFunctionOutput {
 	o := cxFunctionOutput{Type: "function_call_output", CallID: b.ToolUseID, Output: b.Content}
 	if len(b.Images) == 0 {
 		return o
@@ -182,8 +225,11 @@ func codexToolOutput(b *Block) cxFunctionOutput {
 		parts = append(parts, cxInPart{Type: "input_text", Text: b.Content})
 	}
 	for i := range b.Images {
-		if b.Images[i].Type == BlockImage {
+		switch {
+		case b.Images[i].Type == BlockImage:
 			parts = append(parts, codexImage(&b.Images[i]))
+		case b.Images[i].Type == BlockAudio && audio:
+			parts = append(parts, codexAudio(&b.Images[i]))
 		}
 	}
 	o.Output = parts
@@ -224,17 +270,18 @@ type cxRequest struct {
 }
 
 func codexBody(req *Request) ([]byte, error) {
-	return responsesBody(req, openaiEffort(req.Model, req.Thinking), "")
+	return responsesBody(req, openaiEffort(req.Model, req.Thinking), "", codexAudioModel(req.Model))
 }
 
 // responsesBody encodes req for a Responses API at the reasoning effort
 // given ("": none). own names the provider whose encrypted reasoning is
-// replayed ("": anyone's): a backend reads only what it wrote.
-func responsesBody(req *Request, effort, own string) ([]byte, error) {
+// replayed ("": anyone's): a backend reads only what it wrote. audio says
+// the model takes audio blocks; without it they stay out.
+func responsesBody(req *Request, effort, own string, audio bool) ([]byte, error) {
 	r := cxRequest{
 		Model:          req.Model,
 		Instructions:   req.System,
-		Input:          responsesInput(req.Messages, own),
+		Input:          responsesInput(req.Messages, own, audio),
 		Stream:         true,
 		Include:        []string{"reasoning.encrypted_content"},
 		PromptCacheKey: req.SessionID,
@@ -268,10 +315,11 @@ func responsesBody(req *Request, effort, own string) ([]byte, error) {
 
 // codexInput converts history to Responses input items. Thinking blocks are
 // replayed only when they carry Codex encrypted reasoning.
-func codexInput(msgs []Message) []any { return responsesInput(msgs, "") }
+func codexInput(msgs []Message) []any { return responsesInput(msgs, "", false) }
 
-// responsesInput is codexInput for the provider own (see responsesBody).
-func responsesInput(msgs []Message, own string) []any {
+// responsesInput is codexInput for the provider own, and with the audio
+// blocks for a model that takes them (see responsesBody).
+func responsesInput(msgs []Message, own string, audio bool) []any {
 	var items []any
 	for i := range msgs {
 		m := &msgs[i]
@@ -297,6 +345,10 @@ func responsesInput(msgs []Message, own string) []any {
 				if m.Role == RoleUser {
 					parts = append(parts, codexImage(b))
 				}
+			case BlockAudio:
+				if m.Role == RoleUser && audio {
+					parts = append(parts, codexAudio(b))
+				}
 			case BlockThinking:
 				if m.Role != RoleAssistant || b.Encrypted == "" || own != "" && m.Provider != "" && m.Provider != own {
 					continue
@@ -316,7 +368,7 @@ func responsesInput(msgs []Message, own string) []any {
 				items = append(items, cxFunctionCall{Type: "function_call", CallID: b.ID, Name: b.Name, Arguments: args})
 			case BlockToolResult:
 				flush()
-				items = append(items, codexToolOutput(b))
+				items = append(items, codexToolOutput(b, audio))
 			}
 		}
 		flush()
