@@ -21,6 +21,18 @@ const modelCacheTTL = 6 * time.Hour
 type modelCacheEntry struct {
 	Fetched int64    `json:"fetched"`
 	Models  []string `json:"models"`
+	// By is the tego that read the list (its version).
+	By string `json:"by,omitempty"`
+}
+
+// fresh reports a list this tego may show without asking again: read
+// within modelCacheTTL, and by this build. Another build may be offered
+// other models (the Codex backend lists by the client's version: the build
+// that first reached gpt-6.3-astra showed the list of the one before it,
+// without that model, for up to six hours) or fold the same answer into
+// other ids (gemini-helium), so its list is read again.
+func (c modelCacheEntry) fresh() bool {
+	return c.By == version && time.Since(time.Unix(c.Fetched, 0)) < modelCacheTTL
 }
 
 // listModels returns provider/model specs for every provider with
@@ -48,7 +60,7 @@ func (a *app) listModels(refresh bool) (specs, unreachable []string) {
 	defer cancel()
 	var wg sync.WaitGroup
 	for i, name := range names {
-		if c, ok := cache[name]; ok && !refresh && time.Since(time.Unix(c.Fetched, 0)) < modelCacheTTL {
+		if c, ok := cache[name]; ok && !refresh && c.fresh() {
 			results[i].ids = c.Models
 			continue
 		}
@@ -78,7 +90,7 @@ func (a *app) listModels(refresh bool) (specs, unreachable []string) {
 		r := results[i]
 		switch {
 		case r.fetched:
-			cache[name] = modelCacheEntry{Fetched: time.Now().Unix(), Models: r.ids}
+			cache[name] = modelCacheEntry{Fetched: time.Now().Unix(), Models: r.ids, By: version}
 			changed = true
 		case r.err != nil:
 			if c, ok := cache[name]; ok {
