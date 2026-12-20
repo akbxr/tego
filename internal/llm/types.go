@@ -205,7 +205,7 @@ func EffectiveThinking(p Provider, model, level string) string {
 
 // ModelWindows is implemented by providers that know how much a model
 // reads on the account in use, where that differs from the model's own
-// window (GitHub Copilot).
+// window (GitHub Copilot, the Codex backend).
 type ModelWindows interface {
 	// ContextWindow is the most tokens a prompt to model may have, 0 when
 	// unknown. It may ask the provider, within a few seconds.
@@ -514,4 +514,7 @@ type ProviderConfig struct {
 	// OnLimits, when set, gets the subscription limits an answer reports
 	// (Anthropic's anthropic-ratelimit-unified-* headers), refusals too.
 	OnLimits func([]UsageLimit) `json:"-"`
+	// CacheDir is where a provider keeps what it read for the next run
+	// (openai-codex: its model catalogue, for the windows); "": nowhere.
+	CacheDir string `json:"-"`
 }

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strings"
 )
 
 // ModelLister is implemented by providers that can enumerate their models.
@@ -97,42 +96,5 @@ func (p *openaiProvider) ListModels(ctx context.Context) ([]string, error) {
 		ids = append(ids, m.ID)
 	}
 	sort.Strings(ids)
-	return ids, nil
-}
-
-// ListModels queries the Codex backend's model catalogue,
-// skipping models marked hidden.
-func (p *codexProvider) ListModels(ctx context.Context) ([]string, error) {
-	token, err := p.oauth.Token(ctx)
-	if err != nil {
-		return nil, err
-	}
-	h := p.header(token, "")
-	h.Set("Accept", "application/json")
-	h.Del("Content-Type")
-	endpoint := strings.TrimSuffix(p.url, "/responses") + "/models?client_version=" + url.QueryEscape(codexClientVersion)
-	type entry struct {
-		Slug       string `json:"slug"`
-		ID         string `json:"id"`
-		Visibility string `json:"visibility"`
-	}
-	var page struct {
-		Models []entry `json:"models"`
-		Data   []entry `json:"data"`
-	}
-	if err := getJSON(ctx, p.name, endpoint, h, &page); err != nil {
-		return nil, err
-	}
-	var ids []string
-	for _, m := range append(page.Models, page.Data...) {
-		id := m.Slug
-		if id == "" {
-			id = m.ID
-		}
-		if v := strings.ToLower(m.Visibility); id == "" || v == "hide" || v == "hidden" {
-			continue
-		}
-		ids = append(ids, id)
-	}
 	return ids, nil
 }

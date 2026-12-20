@@ -51,7 +51,7 @@ func New(cfg ProviderConfig) (Provider, error) {
 		if cfg.OAuth == nil {
 			return nil, fmt.Errorf("provider %s: openai-codex requires an OAuth login", name)
 		}
-		return &codexProvider{name: name, url: codexURL(base), headers: cfg.Headers, oauth: cfg.OAuth}, nil
+		return &codexProvider{name: name, url: codexURL(base), headers: cfg.Headers, oauth: cfg.OAuth, cacheDir: cfg.CacheDir}, nil
 	case AntigravityKind:
 		if cfg.OAuth == nil || cfg.ProjectID == "" {
 			return nil, fmt.Errorf("provider %s: google-antigravity requires `tego login google-antigravity`", name)

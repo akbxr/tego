@@ -656,6 +656,9 @@ func (c *Config) accountProvider(pc llm.ProviderConfig, name string, cred *auth.
 	if pc.Kind == "openai-codex" && pc.OAuth == nil {
 		return nil, errors.New("openai-codex requires `tego login openai-codex`")
 	}
+	if pc.Kind == "openai-codex" && c.Dir != "" {
+		pc.CacheDir = filepath.Join(c.Dir, "cache") // its model catalogue: a start does not wait for the windows
+	}
 	if pc.Kind == "google-antigravity" && (pc.OAuth == nil || pc.ProjectID == "") {
 		return nil, errors.New("google-antigravity requires `tego login google-antigravity`")
 	}
@@ -720,7 +723,10 @@ func (c *Config) ContextWindowFor(provider, model string) int {
 	case strings.Contains(m, "claude"):
 		return claudeWindow(m)
 	case provider == "openai-codex" || strings.Contains(m, "codex"):
-		return 272_000 // ChatGPT Codex backend
+		// The ChatGPT Codex backend. Its catalogue says each model's
+		// (llm.ContextWindow: 500k for some); this is for when that could
+		// not be read.
+		return 272_000
 	case strings.Contains(m, "chat-latest"):
 		return 128_000
 	case strings.HasPrefix(m, "gpt-5"):

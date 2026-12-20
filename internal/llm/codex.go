@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Codex (ChatGPT Plus/Pro subscription) Responses backend: request shape
@@ -35,6 +37,13 @@ type codexProvider struct {
 	name, url string
 	headers   map[string]string
 	oauth     TokenSource
+
+	// The model catalogue (codexmodels.go).
+	cacheDir   string // where it is kept between runs; "": nowhere
+	catMu      sync.Mutex
+	cat        *codexCatalog // nil: not looked for yet
+	catFailed  time.Time     // when a read of it last failed
+	catReading bool          // a read beside the session is under way
 }
 
 func (p *codexProvider) Name() string { return p.name }
