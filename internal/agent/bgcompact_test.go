@@ -27,6 +27,7 @@ type growProvider struct {
 	arrived chan struct{} // closed when the first one is in
 	hold    chan struct{} // a compaction request answers once this is closed
 	release int           // the turn's request (from 1) that closes hold, having seen the compaction request arrive
+	await   bool          // the turn's last request answers once the compaction request is in (it stays held)
 	fail    error
 	stuck   bool // the turn's request `release` never saw it arrive
 }
@@ -75,6 +76,14 @@ func (p *growProvider) Stream(ctx context.Context, req *llm.Request, _ func(llm.
 	}
 	u := &llm.Usage{Input: estimateTokens(req.Messages)}
 	if i > p.rounds {
+		if p.await {
+			// The summary is asked for beside the turn: without this the
+			// turn may end, and cancel it, before it reaches the provider.
+			select {
+			case <-p.arrived:
+			case <-time.After(10 * time.Second):
+			}
+		}
 		return &llm.Message{Role: llm.RoleAssistant, Blocks: []llm.Block{text("All done.")}, Usage: u}, nil
 	}
 	say := fmt.Sprintf("step %d: ", i) + strings.Repeat("reasoning about the code ", roundText/25)
@@ -506,9 +515,10 @@ func TestPreparedSummaryReadsTheCache(t *testing.T) {
 	}
 }
 
-// A subagent's summary is dropped when its run ends.
+// A subagent's summary is dropped when its run ends, the request for it
+// still unanswered.
 func TestSubagentDropsItsSummary(t *testing.T) {
-	prov := &growProvider{rounds: 16, hold: make(chan struct{}), arrived: make(chan struct{})}
+	prov := &growProvider{rounds: 16, hold: make(chan struct{}), arrived: make(chan struct{}), await: true}
 	a := &Agent{Provider: prov, UI: &infoUI{}, Model: "m", System: "sys", ContextWindow: 100_000, Subagent: true,
 		AutoCompact: true, BackgroundCompact: true, Thinking: "off", Tools: []tools.Tool{lookTool{}}}
 	if err := a.Run(context.Background(), "fix the bug"); err != nil {
